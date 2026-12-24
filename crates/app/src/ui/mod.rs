@@ -62,14 +62,48 @@ use crate::ui::theme::{
 
 /// Always-alive background event dispatcher cadence (independent of `eframe` redraws / App Nap).
 const BG_DISPATCH_INTERVAL: Duration = Duration::from_millis(20);
-/// Idle repaint interval keeping background GUI CPU utilization near 0%.
-const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Repaint interval for transient UI that must expire without further input (toasts).
+const TOAST_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Repaint interval while the replay buffer is live so the header timer ticks once per second.
+const LIVE_TIMER_REPAINT_INTERVAL: Duration = Duration::from_secs(1);
 /// Active clip playback repaint interval (~60 fps smooth playhead & 1080p60 frame updates).
 const PLAYBACK_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 /// Progress repaint interval when an async export/compression job is running.
 const JOB_PROGRESS_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 /// Backoff between automatic pipeline recovery attempts after an unexpected capture stop.
 const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Decide the next timed repaint for the GUI.
+///
+/// Returning `None` leaves the event loop fully event-driven: input events, async worker
+/// completions and the always-alive background dispatcher all call `request_repaint()`
+/// directly. Only animations, timed jobs, expiring toasts and the live buffer timer need a
+/// scheduled wake-up. Hidden/minimized windows never schedule one.
+fn next_repaint_delay(
+    viewport_visible: bool,
+    overlay_active: bool,
+    editor_playing: bool,
+    job_active: bool,
+    toast_active: bool,
+    live_buffer: bool,
+) -> Option<Duration> {
+    if !viewport_visible {
+        return None;
+    }
+    if overlay_active || editor_playing {
+        return Some(PLAYBACK_REPAINT_INTERVAL);
+    }
+    if job_active {
+        return Some(JOB_PROGRESS_REPAINT_INTERVAL);
+    }
+    if toast_active {
+        return Some(TOAST_REPAINT_INTERVAL);
+    }
+    if live_buffer {
+        return Some(LIVE_TIMER_REPAINT_INTERVAL);
+    }
+    None
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Library,
@@ -1787,23 +1821,29 @@ impl CliprsApp {
             }
         }
 
-        // 7. Adaptive low-CPU repaint cadence.
-        let repaint_after = if self.hud_overlay.is_active() {
-            Duration::from_millis(16)
-        } else if self.active_tab == ActiveTab::Editor && self.editor.is_playing() {
-            PLAYBACK_REPAINT_INTERVAL
-        } else if self.editor.has_active_job()
-            || self.quick_compress.is_some()
-            || self.active_oauth.is_some()
-            || self.active_nestrip_verify.is_some()
-            || self.active_upload.is_some()
-            || self.capture_retry_in_progress
-        {
-            JOB_PROGRESS_REPAINT_INTERVAL
-        } else {
-            IDLE_REPAINT_INTERVAL
-        };
-        ctx.request_repaint_after(repaint_after);
+        // 7. Event-driven repaint cadence: only schedule wake-ups while something is
+        //    actually animating or needs timed updates. When idle (e.g. "Waiting for game"),
+        //    input, background workers, and the always-alive dispatcher request repaints
+        //    directly, so no periodic timer is needed. This avoids constant idle wake-ups
+        //    (and the associated DWM/GPU/disk page activity) around the clock.
+        let repaint_after = next_repaint_delay(
+            ctx.input(|i| i.viewport().visible()).unwrap_or(true),
+            self.hud_overlay.is_active(),
+            self.active_tab == ActiveTab::Editor && self.editor.is_playing(),
+            self.editor.has_active_job()
+                || self.quick_compress.is_some()
+                || self.active_oauth.is_some()
+                || self.active_nestrip_verify.is_some()
+                || self.active_upload.is_some()
+                || self.capture_retry_in_progress,
+            self.toast.is_some(),
+            self.last_pipeline_stats
+                .as_ref()
+                .is_some_and(|stats| stats.is_running),
+        );
+        if let Some(repaint_after) = repaint_after {
+            ctx.request_repaint_after(repaint_after);
+        }
     }
 
     fn handle_editor_events(&mut self, events: Vec<EditorEvent>, ctx: &Context) {
@@ -3438,6 +3478,55 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn idle_repaint_is_event_driven_and_only_animations_schedule_wakeups() {
+        // Fully idle (waiting for game, window visible): no timer at all.
+        assert_eq!(
+            next_repaint_delay(true, false, false, false, false, false),
+            None
+        );
+        // Hidden/minimized windows never schedule repaints, even mid-animation.
+        assert_eq!(
+            next_repaint_delay(false, true, true, true, true, true),
+            None
+        );
+        // Live buffer ticks the header timer once per second.
+        assert_eq!(
+            next_repaint_delay(true, false, false, false, false, true),
+            Some(Duration::from_secs(1))
+        );
+        // Playback/overlay and async jobs keep their smooth cadences.
+        assert_eq!(
+            next_repaint_delay(true, true, false, false, false, false),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, true, false, false, false),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, false, true, false, false),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, false, false, true, false),
+            Some(Duration::from_millis(250))
+        );
+        // Priority: overlay/playback > jobs > toast > live timer.
+        assert_eq!(
+            next_repaint_delay(true, true, false, true, true, true),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, false, true, true, true),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, false, false, true, true),
+            Some(Duration::from_millis(250))
+        );
+    }
 
     #[test]
     fn sanitize_clip_rename_stem_validates_and_rejects_unsafe_names() {

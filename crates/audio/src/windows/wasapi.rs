@@ -75,6 +75,37 @@ const CAPTURE_WAIT_TIMEOUT_MS: u32 = 50;
 /// Polling interval while waiting for a configured voice-chat process to launch (`500 ms`).
 const PROCESS_WAIT_POLL_MS: u32 = 500;
 
+/// Maximum backoff while no configured voice-chat process is running (`5 s`). Process
+/// enumeration (`CreateToolhelp32Snapshot`) is not free, and an idle voice-chat track should
+/// not enumerate every process twice per second for an entire session.
+const PROCESS_WAIT_POLL_MAX_MS: u32 = 5_000;
+
+/// Adaptive polling delay for the voice-chat process watcher: starts responsive and backs off
+/// while no matching executable is running, then resets as soon as one attaches.
+#[derive(Debug, Clone, Copy)]
+struct ProcessPollBackoff {
+    next_ms: u32,
+}
+
+impl ProcessPollBackoff {
+    fn new() -> Self {
+        Self {
+            next_ms: PROCESS_WAIT_POLL_MS,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_ms = PROCESS_WAIT_POLL_MS;
+    }
+
+    /// Return the delay to use for this miss and double it for the next one (capped).
+    fn next_wait_ms(&mut self) -> u32 {
+        let wait = self.next_ms;
+        self.next_ms = self.next_ms.saturating_mul(2).min(PROCESS_WAIT_POLL_MAX_MS);
+        wait
+    }
+}
+
 /// Selection mode determining which Windows WASAPI audio source [`WasapiCaptureBackend`] opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasapiCaptureMode {
@@ -482,9 +513,13 @@ fn run_process_name_loopback_loop(
     drop_rx: &Receiver<AudioPcmFrame>,
 ) {
     let mut logged_waiting = false;
+    let mut backoff = ProcessPollBackoff::new();
 
     while !stop_flag.load(Ordering::Acquire) {
+        let mut matched_process = false;
         if let Some((exe_name, pid)) = find_first_matching_process_id(process_names) {
+            matched_process = true;
+            backoff.reset();
             info!(
                 track_id,
                 ?kind,
@@ -544,9 +579,18 @@ fn run_process_name_loopback_loop(
             break;
         }
 
-        // Wait on stop_event with poll timeout so `stop()` wakes immediately.
+        // Responsive 500 ms polling when a match was just seen (e.g. it exited and may restart),
+        // backing off to 5 s while no matching process is running so idle voice-chat tracks do
+        // not enumerate the process list constantly.
+        let wait_ms = if matched_process {
+            PROCESS_WAIT_POLL_MS
+        } else {
+            backoff.next_wait_ms()
+        };
+
+        // Wait on stop_event with the adaptive poll timeout so `stop()` wakes immediately.
         // SAFETY: `stop_event` is a valid manual-reset Win32 event handle.
-        let wait = unsafe { WaitForSingleObject(stop_event.raw(), PROCESS_WAIT_POLL_MS) };
+        let wait = unsafe { WaitForSingleObject(stop_event.raw(), wait_ms) };
         if wait == WAIT_OBJECT_0 {
             break;
         }
@@ -1113,4 +1157,27 @@ fn pump_wasapi_session(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_chat_process_poll_backoff_backs_off_and_resets() {
+        let mut backoff = ProcessPollBackoff::new();
+        assert_eq!(backoff.next_wait_ms(), 500);
+        assert_eq!(backoff.next_wait_ms(), 1_000);
+        assert_eq!(backoff.next_wait_ms(), 2_000);
+        assert_eq!(backoff.next_wait_ms(), 4_000);
+        assert_eq!(backoff.next_wait_ms(), 5_000);
+        assert_eq!(backoff.next_wait_ms(), 5_000, "cap must stay bounded");
+
+        backoff.reset();
+        assert_eq!(
+            backoff.next_wait_ms(),
+            PROCESS_WAIT_POLL_MS,
+            "attaching a process must restore responsive polling"
+        );
+    }
 }

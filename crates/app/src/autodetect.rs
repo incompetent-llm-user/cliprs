@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cliprs_capture::{detect_active_game, foreground_window_id, is_game_process_alive, CapturedWindowInfo};
+use cliprs_capture::{
+    detect_active_game, foreground_window_id, is_game_process_alive, CapturedWindowInfo,
+};
 use cliprs_common::{ClipError, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
@@ -23,6 +25,12 @@ pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 3;
 /// identity check reports no change, bounding detection latency for in-place changes
 /// (window title updates, a focused window going fullscreen, a focused game exiting).
 const FULL_INSPECT_HEARTBEAT: Duration = Duration::from_secs(2);
+
+/// Much slower heartbeat while the foreground window is a known non-game: nothing about
+/// window classification can change without a foreground change, so repeated
+/// process/window/DWM inspection is wasted work (and idle OS I/O). A newly focused game
+/// still triggers an immediate inspection via the foreground identity check.
+const IDLE_FULL_INSPECT_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// State transition emitted by [`GameAutoDetector`] when the active game changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +224,7 @@ fn run_autodetect_loop(
 ) {
     let mut state = GameDetectorState::new(stop_hysteresis_polls);
     let sleep_slice = Duration::from_millis(50);
-    let mut last_foreground: Option<isize> = None;
+    let mut cache = ForegroundInspectionCache::default();
     let mut last_full_inspect: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -229,17 +237,12 @@ fn run_autodetect_loop(
         // so liveness hysteresis still detects exited games within the original ~750 ms.
         // Platforms without a cheap foreground query (forever `None`) always inspect fully.
         let foreground = foreground_window_id();
-        let foreground_changed = foreground != last_foreground;
-        let heartbeat_due =
-            last_full_inspect.is_none_or(|t| t.elapsed() >= FULL_INSPECT_HEARTBEAT);
-        let steady_idle = state.active_game().is_none() && !foreground_changed && foreground.is_some();
-        let steady_focused_game = state
-            .active_game()
-            .is_some_and(|game| Some(game.hwnd) == foreground)
-            && !foreground_changed;
+        let tracked_game = state.active_game().map(|game| game.hwnd);
+        let since_last = last_full_inspect.map(|instant| instant.elapsed());
 
-        if heartbeat_due || (!steady_idle && !steady_focused_game) {
+        if cache.should_inspect(foreground, tracked_game, since_last) {
             let detected = detect_active_game(&allowlist);
+            let was_game = detected.is_some();
             let active_alive = match (state.active_game(), &detected) {
                 (Some(active), None) => is_game_process_alive(active.pid, active.hwnd),
                 _ => false,
@@ -252,7 +255,7 @@ fn run_autodetect_loop(
             } else {
                 *current.lock() = state.active_game().cloned();
             }
-            last_foreground = foreground;
+            cache.record(foreground, was_game);
             last_full_inspect = Some(Instant::now());
         }
 
@@ -262,6 +265,49 @@ fn run_autodetect_loop(
             thread::sleep(step);
             slept += step;
         }
+    }
+}
+
+/// Caches the last full foreground inspection result so unchanged known non-game windows
+/// are only re-inspected on a slow heartbeat.
+#[derive(Debug, Default, Clone, Copy)]
+struct ForegroundInspectionCache {
+    last_foreground: Option<isize>,
+    last_inspected_was_game: bool,
+    inspected_once: bool,
+}
+
+impl ForegroundInspectionCache {
+    fn should_inspect(
+        &self,
+        foreground: Option<isize>,
+        tracked_game: Option<isize>,
+        since_last: Option<Duration>,
+    ) -> bool {
+        if !self.inspected_once {
+            return true;
+        }
+        // Focus moved (including appearing/disappearing) -> always re-classify immediately.
+        if foreground != self.last_foreground {
+            return true;
+        }
+        // A tracked game that is no longer focused stays on the fast cadence so the liveness
+        // hysteresis can notice it exiting or a different window becoming the active game.
+        if tracked_game.is_some_and(|hwnd| Some(hwnd) != foreground) {
+            return true;
+        }
+        let heartbeat = if tracked_game.is_some() || self.last_inspected_was_game {
+            FULL_INSPECT_HEARTBEAT
+        } else {
+            IDLE_FULL_INSPECT_HEARTBEAT
+        };
+        since_last.is_none_or(|elapsed| elapsed >= heartbeat)
+    }
+
+    fn record(&mut self, foreground: Option<isize>, was_game: bool) {
+        self.last_foreground = foreground;
+        self.last_inspected_was_game = was_game;
+        self.inspected_once = true;
     }
 }
 
@@ -360,5 +406,52 @@ mod tests {
             Some(AutoDetectEvent::GameStopped(roblox))
         );
         assert!(state.active_game().is_none());
+    }
+
+    #[test]
+    fn foreground_cache_only_heartbeats_slowly_for_unchanged_known_non_games() {
+        let mut cache = ForegroundInspectionCache::default();
+        let chrome = Some(0x1111);
+
+        // First observation always inspects.
+        assert!(cache.should_inspect(chrome, None, None));
+        cache.record(chrome, false);
+
+        // Unchanged known non-game: no inspection until the idle heartbeat elapses.
+        assert!(!cache.should_inspect(chrome, None, Some(Duration::from_secs(2))));
+        assert!(!cache.should_inspect(chrome, None, Some(Duration::from_secs(9))));
+        assert!(cache.should_inspect(chrome, None, Some(IDLE_FULL_INSPECT_HEARTBEAT)));
+
+        // A focus change invalidates the cache immediately, even before the heartbeat.
+        assert!(cache.should_inspect(Some(0x2222), None, Some(Duration::from_millis(10))));
+    }
+
+    #[test]
+    fn foreground_cache_keeps_fast_cadence_for_focused_and_alt_tabbed_games() {
+        let mut cache = ForegroundInspectionCache::default();
+        let game_hwnd = 0x3333;
+        let game = Some(game_hwnd);
+
+        assert!(cache.should_inspect(game, None, None));
+        cache.record(game, true);
+
+        // Focused tracked game: title/fullscreen changes can happen in place, so keep the
+        // original 2 s heartbeat.
+        assert!(!cache.should_inspect(game, game, Some(Duration::from_millis(500))));
+        assert!(cache.should_inspect(game, game, Some(FULL_INSPECT_HEARTBEAT)));
+
+        // Alt-tabbed game: inspect every poll so liveness hysteresis still works.
+        assert!(cache.should_inspect(Some(0x4444), game, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn foreground_cache_treats_absent_foreground_as_steady_idle() {
+        let mut cache = ForegroundInspectionCache::default();
+        assert!(cache.should_inspect(None, None, None));
+        cache.record(None, false);
+        assert!(!cache.should_inspect(None, None, Some(Duration::from_secs(1))));
+        assert!(cache.should_inspect(None, None, Some(IDLE_FULL_INSPECT_HEARTBEAT)));
+        // A game taking focus after the idle period is detected immediately.
+        assert!(cache.should_inspect(Some(0x5555), None, Some(Duration::from_millis(1))));
     }
 }
