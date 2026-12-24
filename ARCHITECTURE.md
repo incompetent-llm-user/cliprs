@@ -234,7 +234,42 @@ Implemented in `crates/app/src/gpu_diagnostics.rs`, `crates/app/src/ui/mod.rs`,
    swapchain memory the GUI holds on the shared GPU. Note the GUI's footprint is
    small; the dominant GPU-memory consumer is the D3D11 capture/encode pipeline
    (`cliprs-capture`/`cliprs-encoder`), so driver resets remain possible and
-   layers 1–4 are the primary defense.
+   layers 1–6 are the primary defense.
+6. **Prefer DX12 for the GUI on Windows** (`gpu_diagnostics::prefer_dx12_adapter`,
+   called from `run_gui`): installs a `native_adapter_selector` that ranks the
+   adapters wgpu already enumerated by device class first (so a software/WARP
+   DX12 adapter never beats a real GPU) and then prefers DX12 within that class.
+   The reported panic happened on Vulkan; upstream issue reports describe
+   Vulkan device loss while DX12 is reliable on the same hardware, and
+   `egui_wgpu`'s adapter log shows wgpu enumerating Vulkan first on Windows.
+   This is a preference, not a hard lock: Vulkan/GL remain as fallbacks when
+   DX12 is unavailable or cannot present to the window, and setting
+   `WGPU_BACKEND` (e.g. `WGPU_BACKEND=vulkan`) or `WGPU_POWER_PREF` overrides
+   the policy for debugging/power saving. If a future eframe/egui upgrade fixes
+   the underlying panic, this layer can stay — it is independent of the crash
+   handling.
+
+### Native abort hardening (Windows Graphics Capture)
+
+The `0xC0000409` native abort did not produce a crash-log entry because it is
+not a Rust panic: on affected Windows 10 builds
+`IGraphicsCaptureItemInterop::CreateForMonitor` / `CreateForWindow` throw a
+C++/WinRT exception, and Rust cannot unwind a foreign exception across FFI.
+`crates/capture/build.rs` therefore builds a tiny C++ exception boundary
+(`crates/capture/src/windows/capture_item_interop.cpp`) on native Windows hosts;
+it catches the exception and returns `ERROR_NOT_SUPPORTED`, so
+`crates/capture/src/windows/wgc.rs` can map the failure to a contextual
+`ClipError::Capture` (reported in the UI and `cliprs.log`) instead of killing the
+process. Cross-compiling from a non-Windows host keeps the direct-interop path
+with a build-script warning, preserving the cross-platform build.
+
+Because native aborts can still happen elsewhere (driver fast-fail, forced
+termination), `run_gui` also writes `cliprs.last-run` at startup and deletes it
+on a clean exit. If the marker exists on the next launch, the previous process
+died without running its shutdown path; cliprs logs a warning and shows a
+startup recovery toast pointing at `cliprs.log` / `cliprs-crash.log` (forcing the
+window visible once if the app is configured to start minimized). This is purely
+local (no telemetry or network upload).
 
 ### What was deliberately not done
 
@@ -249,3 +284,14 @@ Implemented in `crates/app/src/gpu_diagnostics.rs`, `crates/app/src/ui/mod.rs`,
   relaunch.
 - **Catching the panic and continuing with a zombie GUI**: rejected — the device
   is permanently dead, so every subsequent frame would panic again.
+- **Hard-locking the Windows GUI to DX12**: rejected in favour of a preference —
+  a machine without a usable DX12 adapter would otherwise fail to open the GUI.
+  `prefer_dx12_adapter` keeps Vulkan/GL as fallbacks and honours `WGPU_BACKEND`
+  / `WGPU_POWER_PREF`.
+- **Vendoring/patching egui-wgpu 0.38.1**: rejected as disproportionate. The
+  proper fix is upstream PR #8452, which is unreleased at the time of writing.
+  **Recommendation:** when egui/eframe 0.39 (or a 0.38.x patch release containing
+  #8452) is available, bump `eframe`, `egui`, and `egui_extras` together and
+  re-verify the device-loss path; the diagnostics and `catch_unwind` layers can
+  remain as defense in depth. This requires a dependency upgrade and is not part
+  of this patch.

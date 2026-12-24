@@ -13,24 +13,20 @@
 //!    frame so the pool never stalls, and enqueue into a bounded `crossbeam_channel` using
 //!    non-blocking drop-oldest backpressure.
 //!
-//! # Known issue: process abort on native Windows (`0xC0000409`)
+//! # Older Windows capture-item exception guard
 //!
-//! Reported against a native Windows 10 x64 build: every real capture aborts the process with
-//! exit code `0xC0000409` (`STATUS_STACK_BUFFER_OVERRUN` / fast-fail) and no readable error — no
-//! message, no crash log, and `install_panic_hook` never fires because this is not a Rust panic.
-//! The synthetic `--target test` backend is unaffected, so CI and smoke tests do not cover it.
+//! Affected Windows 10 builds can throw a native C++ exception from
+//! `IGraphicsCaptureItemInterop::CreateForMonitor` / `CreateForWindow` instead of returning an
+//! `HRESULT`. Allowing that exception to cross the Rust FFI boundary aborts the process with
+//! `0xC0000409` before the surrounding `Result` handling can run, which is why the panic hook
+//! never fires for this crash.
 //!
-//! The abort is a C++/WinRT exception thrown across the FFI boundary, which Rust will not unwind;
-//! `panic = "abort"` in the release profile turns it into a fail-fast. Because that pre-empts the
-//! `?` and `if let Err(..)` handling below, the throwing call is localized only by the last log
-//! line emitted — the one at the end of `D3D11CaptureDevice::new()` in `super::d3d11`. Everything
-//! after it in `WgcCaptureBackend::start` and `D3D11CaptureDevice::from_parts` is a candidate.
-//! The `SetIs*` session setters are the most suspicious, since a thrown exception cannot become
-//! the `Err` their guards expect.
-//!
-//! Do not change these calls on speculation: pin the throwing one with tracing markers in a debug
-//! build first (the dev profile keeps `panic = "unwind"` and prints the real message instead of a
-//! fail-fast).
+//! Native Windows builds therefore compile the small C++ boundary in
+//! `capture_item_interop.cpp` (see `build.rs`), which catches the exception and returns an
+//! `HRESULT`. The `Result` below then surfaces a contextual [`ClipError::Capture`] that is logged
+//! and shown in the UI instead of killing the process. This does not make an affected OS build
+//! capturable; installing the latest Windows cumulative update remains necessary if item creation
+//! fails.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -621,16 +617,115 @@ impl Drop for WgcCaptureBackend {
     }
 }
 
+#[cfg(cliprs_wgc_exception_guard)]
+unsafe extern "system" {
+    fn cliprs_wgc_create_for_window(
+        interop: *mut c_void,
+        window: HWND,
+        riid: *const windows_core::GUID,
+        result: *mut *mut c_void,
+    ) -> windows_core::HRESULT;
+    fn cliprs_wgc_create_for_monitor(
+        interop: *mut c_void,
+        monitor: HMONITOR,
+        riid: *const windows_core::GUID,
+        result: *mut *mut c_void,
+    ) -> windows_core::HRESULT;
+}
+
+/// Build the contextual error surfaced when `IGraphicsCaptureItemInterop` cannot create a capture
+/// item. Shared by the guarded and unguarded build paths so both report the target and HRESULT.
+fn capture_item_creation_error(target: &str, err: windows_core::Error) -> ClipError {
+    ClipError::Capture(capture_item_creation_message(
+        target,
+        &err.to_string(),
+        cfg!(cliprs_wgc_exception_guard),
+    ))
+}
+
+/// Format the capture-item error, appending the Windows-update hint only on builds that use the
+/// C++ exception guard (i.e. native Windows hosts). Cross-compiled check builds take the direct
+/// interop path and must not claim the guard is active.
+fn capture_item_creation_message(target: &str, detail: &str, guarded: bool) -> String {
+    let mut message = format!(
+        "Windows Graphics Capture could not create a capture item for the {target}: {detail}"
+    );
+    if guarded {
+        message.push_str(
+            ". On older Windows 10 builds, install the latest cumulative update if this persists; \
+             affected builds can throw a native exception instead of returning an error",
+        );
+    }
+    message
+}
+
+#[cfg(cliprs_wgc_exception_guard)]
 fn create_item_for_window(hwnd: HWND) -> Result<GraphicsCaptureItem> {
     let interop: IGraphicsCaptureItemInterop =
         windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
-    Ok(item)
+    let mut raw = std::ptr::null_mut();
+    let hr = unsafe {
+        cliprs_wgc_create_for_window(interop.as_raw(), hwnd, &GraphicsCaptureItem::IID, &mut raw)
+    };
+    hr.ok()
+        .map_err(|err| capture_item_creation_error("window", err))?;
+    unsafe { windows_core::imp::from_abi(raw) }
+        .map_err(|err| capture_item_creation_error("window", err))
 }
 
+#[cfg(cliprs_wgc_exception_guard)]
 fn create_item_for_monitor(hmon: HMONITOR) -> Result<GraphicsCaptureItem> {
     let interop: IGraphicsCaptureItemInterop =
         windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmon)? };
+    let mut raw = std::ptr::null_mut();
+    let hr = unsafe {
+        cliprs_wgc_create_for_monitor(interop.as_raw(), hmon, &GraphicsCaptureItem::IID, &mut raw)
+    };
+    hr.ok()
+        .map_err(|err| capture_item_creation_error("monitor", err))?;
+    unsafe { windows_core::imp::from_abi(raw) }
+        .map_err(|err| capture_item_creation_error("monitor", err))
+}
+
+#[cfg(not(cliprs_wgc_exception_guard))]
+fn create_item_for_window(hwnd: HWND) -> Result<GraphicsCaptureItem> {
+    let interop: IGraphicsCaptureItemInterop =
+        windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
+        .map_err(|err| capture_item_creation_error("window", err))?;
     Ok(item)
+}
+
+#[cfg(not(cliprs_wgc_exception_guard))]
+fn create_item_for_monitor(hmon: HMONITOR) -> Result<GraphicsCaptureItem> {
+    let interop: IGraphicsCaptureItemInterop =
+        windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmon) }
+        .map_err(|err| capture_item_creation_error("monitor", err))?;
+    Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_item_creation_error_is_contextual() {
+        let err = windows_core::Error::from_hresult(windows_core::HRESULT(0x8007_0032u32 as i32));
+        let mapped = capture_item_creation_error("monitor", err);
+        let message = mapped.to_string();
+        assert!(message.contains("capture item for the monitor"));
+        assert!(message.contains("0x80070032"));
+        #[cfg(cliprs_wgc_exception_guard)]
+        assert!(message.contains("cumulative update"));
+    }
+
+    #[test]
+    fn exception_guard_hint_is_only_added_on_guarded_builds() {
+        let guarded = capture_item_creation_message("window", "0x80070032", true);
+        assert!(guarded.contains("cumulative update"));
+        let direct = capture_item_creation_message("window", "0x80070032", false);
+        assert!(!direct.contains("cumulative update"));
+        assert!(direct.contains("capture item for the window"));
+    }
 }

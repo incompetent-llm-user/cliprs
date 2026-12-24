@@ -31,6 +31,25 @@ pub const LOG_FILE_NAME: &str = "cliprs.log";
 /// Crash backtrace log file name inside [`logs_dir`].
 pub const CRASH_LOG_FILE_NAME: &str = "cliprs-crash.log";
 
+/// Run-marker file name inside [`logs_dir`].
+///
+/// Written on GUI startup and removed on a clean exit. If it is still present on
+/// the next launch, the previous process died without running its shutdown path
+/// (native abort, driver fast-fail, forced termination) — the panic hook cannot
+/// observe those failures.
+pub const RUN_MARKER_FILE_NAME: &str = "cliprs.last-run";
+
+/// Metadata captured at GUI startup for detecting an unclean previous exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousRun {
+    /// cliprs version recorded by the previous run.
+    pub version: String,
+    /// Process id recorded by the previous run.
+    pub pid: u32,
+    /// RFC 3339 timestamp of the previous run's startup.
+    pub started: String,
+}
+
 /// Directory storing persistent runtime and crash logs (`<data_dir>/cliprs`).
 pub fn logs_dir() -> PathBuf {
     if let Some(base_dirs) = directories::BaseDirs::new() {
@@ -47,6 +66,11 @@ pub fn log_file_path() -> PathBuf {
 /// Full path to the crash report file (`<data_dir>/cliprs/cliprs-crash.log`).
 pub fn crash_log_path() -> PathBuf {
     logs_dir().join(CRASH_LOG_FILE_NAME)
+}
+
+/// Full path to the run marker (`<data_dir>/cliprs/cliprs.last-run`).
+pub fn run_marker_path() -> PathBuf {
+    logs_dir().join(RUN_MARKER_FILE_NAME)
 }
 
 /// Open `path` for appending logs, creating parent directories and truncating the file first if
@@ -194,6 +218,114 @@ fn write_crash_report_to(path: &Path, report: &str) -> io::Result<()> {
     file.flush()
 }
 
+/// Format the run-marker contents written at GUI startup.
+fn format_run_marker(version: &str, pid: u32, started: &str) -> String {
+    format!("version={version}\npid={pid}\nstarted={started}\n")
+}
+
+/// Parse a run marker written by [`format_run_marker`]. Returns `None` for a
+/// malformed/partial marker (for example a torn write during a native abort), in
+/// which case the caller still knows the previous run did not exit cleanly.
+fn parse_run_marker(text: &str) -> Option<PreviousRun> {
+    let mut version = None;
+    let mut pid = 0;
+    let mut started = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "version" => version = Some(value.trim().to_string()),
+            "pid" => pid = value.trim().parse().unwrap_or(0),
+            "started" => started = Some(value.trim().to_string()),
+            _ => {}
+        }
+    }
+    Some(PreviousRun {
+        version: version?,
+        pid,
+        started: started?,
+    })
+}
+
+/// Write the run marker at `path` and return the marker left by the previous run,
+/// if any. The returned marker means the previous GUI process did not reach its
+/// clean-exit path (native abort, `0xC0000409` fast-fail, forced termination, …).
+pub fn begin_run_marker_at(path: &Path) -> io::Result<Option<PreviousRun>> {
+    let previous = match fs::read_to_string(path) {
+        Ok(text) => Some(parse_run_marker(&text).unwrap_or_else(|| PreviousRun {
+            // A torn/partial marker still proves the previous run did not clean up.
+            version: "unknown".to_string(),
+            pid: 0,
+            started: "unknown".to_string(),
+        })),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => None,
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(
+        path,
+        format_run_marker(
+            crate::VERSION,
+            std::process::id(),
+            &Local::now().to_rfc3339(),
+        ),
+    )?;
+    Ok(previous)
+}
+
+/// Remove the run marker after a clean GUI exit. A missing marker is not an error.
+pub fn clear_run_marker_at(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Write [`run_marker_path`], returning the metadata of the previous run when it
+/// died without cleaning up. Filesystem failures degrade to a warning:
+/// diagnostics must never prevent cliprs from starting.
+pub fn begin_run_marker() -> Option<PreviousRun> {
+    match begin_run_marker_at(&run_marker_path()) {
+        Ok(previous) => previous,
+        Err(err) => {
+            tracing::warn!(
+                path = %run_marker_path().display(),
+                error = %err,
+                "could not write run marker; native-abort detection disabled for this run"
+            );
+            None
+        }
+    }
+}
+
+/// Remove the run marker after a clean GUI exit.
+pub fn clear_run_marker() {
+    if let Err(err) = clear_run_marker_at(&run_marker_path()) {
+        tracing::warn!(
+            path = %run_marker_path().display(),
+            error = %err,
+            "could not remove run marker"
+        );
+    }
+}
+
+/// Human-readable startup notice explaining that the previous run did not exit
+/// cleanly. Deliberately local-only: no telemetry or network upload.
+pub fn format_recovery_notice(previous: &PreviousRun) -> String {
+    format!(
+        "cliprs did not shut down cleanly on the previous run (version {} started {}). \
+         This usually means a native crash or forced termination. \
+         See {} and {} in the cliprs data folder.",
+        previous.version, previous.started, LOG_FILE_NAME, CRASH_LOG_FILE_NAME
+    )
+}
+
 /// Install a process-wide panic hook that writes a full diagnostic crash report and backtrace to
 /// `<data_dir>/cliprs/cliprs-crash.log` while preserving any previously registered hook.
 ///
@@ -232,13 +364,15 @@ pub fn install_panic_hook() {
         // Open in pure append mode (no size-based truncation): at panic time we
         // must never destroy the diagnostic history we are correlating against.
         let correlation = format!(
-            "PANIC timestamp={timestamp} thread={thread_name} location={location} \
+            "PANIC timestamp={timestamp} version={} thread={thread_name} location={location} \
              message={message:?} gpu_device_lost={} gpu_loss_detail={:?} \
-             gpu_uncaptured_errors={} gpu_last_error={:?}\n",
+             gpu_uncaptured_errors={} gpu_last_error={:?} gpu_adapter={:?}\n",
+            crate::VERSION,
             gpu.device_lost,
             gpu.device_lost_detail,
             gpu.uncaptured_error_count,
             gpu.last_uncaptured_error,
+            gpu.device_info,
         );
         let append_result = fs::create_dir_all(logs_dir()).and_then(|_| {
             OpenOptions::new()
@@ -366,6 +500,64 @@ mod tests {
         assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("cliprs"));
         assert_eq!(log_file_path(), dir.join(LOG_FILE_NAME));
         assert_eq!(crash_log_path(), dir.join(CRASH_LOG_FILE_NAME));
+        assert_eq!(run_marker_path(), dir.join(RUN_MARKER_FILE_NAME));
+    }
+
+    #[test]
+    fn run_marker_detects_previous_run_and_clears_cleanly() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("nested").join(RUN_MARKER_FILE_NAME);
+
+        // First launch: no previous marker.
+        assert_eq!(begin_run_marker_at(&path).expect("begin first run"), None);
+        let current = fs::read_to_string(&path).expect("read current marker");
+        assert!(current.contains(&format!("version={}", crate::VERSION)));
+        assert!(current.contains("started="));
+
+        // Simulate a previous process killed without cleanup.
+        fs::write(
+            &path,
+            "version=0.2.0\npid=42\nstarted=2026-01-02T03:04:05Z\n",
+        )
+        .expect("write previous marker");
+        let previous = begin_run_marker_at(&path)
+            .expect("begin second run")
+            .expect("previous run detected");
+        assert_eq!(previous.version, "0.2.0");
+        assert_eq!(previous.pid, 42);
+        assert_eq!(previous.started, "2026-01-02T03:04:05Z");
+
+        clear_run_marker_at(&path).expect("clear marker");
+        assert!(!path.exists());
+        // Clearing an already-clean marker is not an error.
+        clear_run_marker_at(&path).expect("clear missing marker");
+    }
+
+    #[test]
+    fn malformed_run_marker_still_reports_unclean_exit() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join(RUN_MARKER_FILE_NAME);
+        fs::write(&path, "garbage without keys").expect("write malformed marker");
+        let previous = begin_run_marker_at(&path)
+            .expect("begin run")
+            .expect("malformed marker still means unclean exit");
+        assert_eq!(previous.version, "unknown");
+        assert_eq!(previous.started, "unknown");
+    }
+
+    #[test]
+    fn recovery_notice_names_previous_run_and_logs() {
+        let previous = PreviousRun {
+            version: "0.2.0".to_string(),
+            pid: 42,
+            started: "2026-01-02T03:04:05Z".to_string(),
+        };
+        let notice = format_recovery_notice(&previous);
+        assert!(notice.contains("did not shut down cleanly"));
+        assert!(notice.contains("0.2.0"));
+        assert!(notice.contains("2026-01-02T03:04:05Z"));
+        assert!(notice.contains(LOG_FILE_NAME));
+        assert!(notice.contains(CRASH_LOG_FILE_NAME));
     }
 
     #[test]

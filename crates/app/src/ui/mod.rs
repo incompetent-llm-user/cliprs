@@ -194,6 +194,21 @@ struct BgDispatchContext {
 
 /// Launch the native `eframe` / `egui` `cliprs` desktop application.
 pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
+    // Native aborts (`0xC0000409` fast-fail, driver fail-fast) bypass the panic
+    // hook entirely. A run marker lets the next launch notice that the previous
+    // process never reached its clean-exit path and surface a recovery notice.
+    // This runs after the single-instance guard, so a duplicate launch cannot
+    // overwrite the primary instance's marker.
+    let recovery_notice = crate::logging::begin_run_marker().map(|previous| {
+        tracing::warn!(
+            previous_version = %previous.version,
+            previous_started = %previous.started,
+            previous_pid = previous.pid,
+            "previous cliprs run did not shut down cleanly (native abort or forced termination)"
+        );
+        crate::logging::format_recovery_notice(&previous)
+    });
+
     // Persist initial default config on first run so users can inspect or edit config.toml.
     if !config_path.exists() {
         if let Err(err) = config.save(&config_path) {
@@ -218,7 +233,16 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([940.0, 620.0])
         .with_icon(Arc::new(icon));
-    let start_minimized = config.start_minimized;
+    let start_minimized = if config.start_minimized && recovery_notice.is_some() {
+        // A hidden tray start would hide the recovery notice; show the window once
+        // after an unclean exit so the user actually sees it.
+        tracing::info!(
+            "previous run did not shut down cleanly; opening the window to show the recovery notice"
+        );
+        false
+    } else {
+        config.start_minimized
+    };
 
     let mut native_options = eframe::NativeOptions {
         viewport,
@@ -235,10 +259,27 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         .surface
         .desired_maximum_frame_latency = Some(1);
 
+    // Prefer DX12 for the GUI on Windows: the egui-wgpu device-loss crash
+    // (emilk/egui#8450) was observed on the Vulkan backend, and upstream reports
+    // Vulkan device loss while DX12 is reliable on the same hardware. Vulkan/GL
+    // remain as fallbacks; `WGPU_BACKEND` / `WGPU_POWER_PREF` override this
+    // preference.
+    crate::gpu_diagnostics::prefer_dx12_adapter(&mut native_options.wgpu_options);
+
     let app_creator: eframe::AppCreator<'_> = Box::new(move |cc: &eframe::CreationContext<'_>| {
         let mut app = CliprsApp::new(cc, config, config_path);
         if start_minimized {
             app.pending_start_minimized = true;
+        }
+        if let Some(notice) = recovery_notice {
+            if app.toast.is_none() {
+                app.toast = Some(Toast {
+                    kind: ToastKind::Info,
+                    message: notice,
+                    created_at: Instant::now(),
+                    duration: Duration::from_secs(15),
+                });
+            }
         }
         Ok(Box::new(app))
     });
@@ -260,18 +301,24 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         Ok(Ok(())) => {
             // Clean exit: user quit, or the GPU device-loss mitigation in
             // `CliprsApp::logic` closed the window before egui-wgpu could panic.
+            crate::logging::clear_run_marker();
             if gpu.device_lost {
                 show_gpu_device_lost_dialog(&gpu, None);
             }
             Ok(())
         }
-        Ok(Err(err)) => Err(ClipError::Config(format!(
-            "failed to launch native cliprs GUI: {err}"
-        ))),
+        Ok(Err(err)) => {
+            // eframe refused to start (adapter/driver error): a deliberate exit.
+            crate::logging::clear_run_marker();
+            Err(ClipError::Config(format!(
+                "failed to launch native cliprs GUI: {err}"
+            )))
+        }
         Err(panic_payload) => {
             // A panic unwound out of the winit event loop. `CliprsApp::drop` already
             // ran during the unwind, so the pipeline/tray/hotkeys were cleaned up
-            // and the crash report was written by the panic hook.
+            // and the crash report was written by the panic hook. Leave the run
+            // marker in place so the next launch also reports the unclean exit.
             let message = crate::logging::panic_payload_message(panic_payload.as_ref());
             tracing::error!(
                 panic = %message,

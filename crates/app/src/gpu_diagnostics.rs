@@ -22,6 +22,13 @@
 //!    ([`crate::logging`]) can embed the GPU device state in the crash report and
 //!    [`crate::ui`] can initiate a clean shutdown before egui-wgpu panics on the
 //!    dead device.
+//! 3. Configures the GUI's wgpu adapter preference ([`prefer_dx12_adapter`]):
+//!    on Windows, prefer a DX12 adapter of the same device class over Vulkan.
+//!    The reported crash happened on the Vulkan backend, and upstream reports
+//!    device loss on Vulkan while DX12 is reliable for the same hardware. The
+//!    preference only reorders adapters that wgpu already enumerated; if DX12 is
+//!    unavailable, Vulkan/GL still fall back normally (and `WGPU_BACKEND` always
+//!    wins when set).
 //!
 //! The device-lost callback distinguishes [`wgpu::DeviceLostReason::Unknown`]
 //! (genuine loss: driver reset, OOM) from [`wgpu::DeviceLostReason::Destroyed`]
@@ -76,6 +83,126 @@ pub fn snapshot() -> GpuDiagnosticsSnapshot {
         uncaptured_error_count: UNCAPTURED_ERROR_COUNT.load(Ordering::Relaxed),
         last_uncaptured_error: LAST_UNCAPTURED_ERROR.lock().clone(),
         device_info: DEVICE_INFO.lock().clone(),
+    }
+}
+
+/// One enumerated adapter reduced to the fields that drive GUI adapter preference.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy)]
+struct AdapterCandidate {
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    surface_supported: bool,
+}
+
+/// Rank a surface-compatible adapter for the GUI renderer (lower is better).
+///
+/// Device class is the primary key so a software DX12 adapter (Microsoft Basic
+/// Render Driver / WARP) never beats a real GPU. Within the same class, DX12 wins
+/// when `prefer_dx12` is set because the reported `egui-wgpu` device loss happened
+/// on Vulkan, and upstream reports Vulkan device loss while DX12 is reliable.
+#[cfg(any(target_os = "windows", test))]
+fn adapter_rank(candidate: &AdapterCandidate, prefer_dx12: bool) -> Option<(u8, u8)> {
+    if !candidate.surface_supported {
+        return None;
+    }
+    let device_rank = match candidate.device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        wgpu::DeviceType::Other => 4,
+    };
+    let backend_rank = if prefer_dx12 && candidate.backend == wgpu::Backend::Dx12 {
+        0
+    } else {
+        1
+    };
+    Some((device_rank, backend_rank))
+}
+
+/// Pick the best surface-compatible adapter index, preserving enumeration order
+/// as the tie-breaker. Returns `None` when no enumerated adapter can present to
+/// the GUI surface.
+#[cfg(any(target_os = "windows", test))]
+fn select_preferred_adapter(candidates: &[AdapterCandidate], prefer_dx12: bool) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            adapter_rank(candidate, prefer_dx12).map(|rank| (rank, index))
+        })
+        .min()
+        .map(|(_, index)| index)
+}
+
+/// Prefer a DX12 adapter for the GUI renderer on Windows.
+///
+/// The crash report for emilk/egui#8450 was produced on the Vulkan backend;
+/// upstream reports GPU device loss on Vulkan while DX12 is reliable for the same
+/// hardware. This installs a `native_adapter_selector` that reorders the adapters
+/// wgpu already enumerated (DX12 first within the same device class), so Vulkan
+/// and GL remain available as fallbacks when DX12 is absent or cannot present to
+/// the window. `WGPU_BACKEND` and `WGPU_POWER_PREF` always win when the user sets
+/// them.
+pub fn prefer_dx12_adapter(config: &mut eframe::WgpuConfiguration) {
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("WGPU_BACKEND").is_some()
+            || std::env::var_os("WGPU_POWER_PREF").is_some()
+        {
+            tracing::info!(
+                "WGPU_BACKEND/WGPU_POWER_PREF set; keeping the user-selected wgpu adapter policy"
+            );
+            return;
+        }
+
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup else {
+            tracing::info!(
+                "wgpu setup is externally supplied; GUI adapter preference left unchanged"
+            );
+            return;
+        };
+        if setup.native_adapter_selector.is_some() {
+            tracing::info!("wgpu adapter selector already set; leaving it unchanged");
+            return;
+        }
+
+        setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            let candidates: Vec<AdapterCandidate> = adapters
+                .iter()
+                .map(|adapter| {
+                    let info = adapter.get_info();
+                    AdapterCandidate {
+                        backend: info.backend,
+                        device_type: info.device_type,
+                        surface_supported: surface
+                            .is_none_or(|surface| adapter.is_surface_supported(surface)),
+                    }
+                })
+                .collect();
+            let index = select_preferred_adapter(&candidates, true).ok_or_else(|| {
+                format!(
+                    "none of the {} enumerated wgpu adapters supports the GUI surface",
+                    adapters.len()
+                )
+            })?;
+            let info = adapters[index].get_info();
+            tracing::info!(
+                backend = ?info.backend,
+                device_type = ?info.device_type,
+                name = %info.name,
+                driver = %info.driver,
+                "selected wgpu adapter for GUI (DX12 preferred on Windows)"
+            );
+            Ok(adapters[index].clone())
+        }));
+        tracing::info!("configured GUI wgpu adapter selection to prefer DX12 on Windows");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = config;
     }
 }
 
@@ -225,7 +352,9 @@ mod tests {
         let snap = GpuDiagnosticsSnapshot::default();
         assert!(!snap.device_lost);
         assert_eq!(snap.uncaptured_error_count, 0);
-        assert!(snap.crash_report_section("unrelated panic", "crates/app/src/main.rs:1:1").is_empty());
+        assert!(snap
+            .crash_report_section("unrelated panic", "crates/app/src/main.rs:1:1")
+            .is_empty());
     }
 
     #[test]
@@ -256,5 +385,57 @@ mod tests {
         assert!(section.contains("Device lost : YES"));
         assert!(section.contains("DXGI_DEVICE_REMOVED"));
         assert!(section.contains('3'));
+    }
+
+    fn candidate(
+        backend: wgpu::Backend,
+        device_type: wgpu::DeviceType,
+        surface_supported: bool,
+    ) -> AdapterCandidate {
+        AdapterCandidate {
+            backend,
+            device_type,
+            surface_supported,
+        }
+    }
+
+    #[test]
+    fn adapter_preference_prefers_dx12_within_same_device_class() {
+        let candidates = [
+            candidate(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, true),
+            candidate(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true),
+        ];
+        assert_eq!(select_preferred_adapter(&candidates, true), Some(1));
+        // Without the DX12 preference (non-Windows) enumeration order is preserved.
+        assert_eq!(select_preferred_adapter(&candidates, false), Some(0));
+    }
+
+    #[test]
+    fn adapter_preference_never_picks_software_over_a_gpu() {
+        let candidates = [
+            candidate(wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, true),
+            candidate(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, true),
+        ];
+        assert_eq!(select_preferred_adapter(&candidates, true), Some(1));
+    }
+
+    #[test]
+    fn adapter_preference_skips_adapters_that_cannot_present() {
+        let candidates = [
+            candidate(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false),
+            candidate(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu, true),
+        ];
+        assert_eq!(select_preferred_adapter(&candidates, true), Some(1));
+        assert_eq!(
+            select_preferred_adapter(
+                &[candidate(
+                    wgpu::Backend::Dx12,
+                    wgpu::DeviceType::DiscreteGpu,
+                    false
+                )],
+                true
+            ),
+            None
+        );
     }
 }
