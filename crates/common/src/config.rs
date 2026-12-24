@@ -8,6 +8,39 @@ use crate::error::{ClipError, Result};
 use crate::frame::CaptureTarget;
 use crate::media::{AudioCodec, EncoderPreference, QualityPreset, ResolutionPreset, VideoCodec};
 
+/// Bounds for the user-editable replay buffer window in seconds.
+pub const MIN_REPLAY_DURATION_SECS: u32 = 5;
+pub const MAX_REPLAY_DURATION_SECS: u32 = 300;
+/// Bounds for the user-editable capture/encode frame rate.
+pub const MIN_CAPTURE_FPS: u32 = 1;
+pub const MAX_CAPTURE_FPS: u32 = 240;
+/// Bounds for user-entered custom output dimensions (even values only).
+pub const MIN_RESOLUTION_DIMENSION: u32 = 64;
+pub const MAX_RESOLUTION_WIDTH: u32 = 7680;
+pub const MAX_RESOLUTION_HEIGHT: u32 = 4320;
+
+/// Validate an optional custom resolution against encoder-safe bounds.
+fn validate_resolution(field: &str, resolution: ResolutionPreset) -> Result<()> {
+    let ResolutionPreset::Custom { width, height } = resolution else {
+        return Ok(());
+    };
+    if width < MIN_RESOLUTION_DIMENSION
+        || height < MIN_RESOLUTION_DIMENSION
+        || width > MAX_RESOLUTION_WIDTH
+        || height > MAX_RESOLUTION_HEIGHT
+    {
+        return Err(ClipError::Config(format!(
+            "{field} custom resolution {width}x{height} out of bounds ({MIN_RESOLUTION_DIMENSION}x{MIN_RESOLUTION_DIMENSION}..={MAX_RESOLUTION_WIDTH}x{MAX_RESOLUTION_HEIGHT})",
+        )));
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(ClipError::Config(format!(
+            "{field} custom resolution {width}x{height} must use even dimensions",
+        )));
+    }
+    Ok(())
+}
+
 /// Video capture backend settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,26 +70,13 @@ impl Default for CaptureConfig {
 
 impl CaptureConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.fps == 0 || self.fps > 240 {
+        if !(MIN_CAPTURE_FPS..=MAX_CAPTURE_FPS).contains(&self.fps) {
             return Err(ClipError::Config(format!(
-                "capture.fps must be in 1..=240, got {}",
+                "capture.fps must be in {MIN_CAPTURE_FPS}..={MAX_CAPTURE_FPS}, got {}",
                 self.fps
             )));
         }
-        if let ResolutionPreset::Custom { width, height } = self.resolution {
-            if width < 64 || height < 64 || width > 7680 || height > 4320 {
-                return Err(ClipError::Config(format!(
-                    "custom resolution {}x{} out of bounds (64x64..=7680x4320)",
-                    width, height
-                )));
-            }
-            if width % 2 != 0 || height % 2 != 0 {
-                return Err(ClipError::Config(format!(
-                    "custom resolution {}x{} must use even dimensions",
-                    width, height
-                )));
-            }
-        }
+        validate_resolution("capture", self.resolution)?;
         Ok(())
     }
 }
@@ -126,9 +146,9 @@ impl Default for BufferConfig {
 
 impl BufferConfig {
     pub fn validate(&self) -> Result<()> {
-        if !(5..=300).contains(&self.duration_secs) {
+        if !(MIN_REPLAY_DURATION_SECS..=MAX_REPLAY_DURATION_SECS).contains(&self.duration_secs) {
             return Err(ClipError::Config(format!(
-                "buffer.duration_secs must be in 5..=300, got {}",
+                "buffer.duration_secs must be in {MIN_REPLAY_DURATION_SECS}..={MAX_REPLAY_DURATION_SECS}, got {}",
                 self.duration_secs
             )));
         }
@@ -616,26 +636,13 @@ impl AutoCompressConfig {
                 self.bitrate_kbps
             )));
         }
-        if !(1..=240).contains(&self.fps) {
+        if !(MIN_CAPTURE_FPS..=MAX_CAPTURE_FPS).contains(&self.fps) {
             return Err(ClipError::Config(format!(
-                "auto_compress_options.fps must be in 1..=240, got {}",
+                "auto_compress_options.fps must be in {MIN_CAPTURE_FPS}..={MAX_CAPTURE_FPS}, got {}",
                 self.fps
             )));
         }
-        if let ResolutionPreset::Custom { width, height } = self.resolution {
-            if width < 64 || height < 64 || width > 7680 || height > 4320 {
-                return Err(ClipError::Config(format!(
-                    "auto_compress_options custom resolution {}x{} out of bounds (64x64..=7680x4320)",
-                    width, height
-                )));
-            }
-            if width % 2 != 0 || height % 2 != 0 {
-                return Err(ClipError::Config(format!(
-                    "auto_compress_options custom resolution {}x{} must use even dimensions",
-                    width, height
-                )));
-            }
-        }
+        validate_resolution("auto_compress_options", self.resolution)?;
         Ok(())
     }
 }
@@ -999,6 +1006,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn close_to_tray_defaults_true_and_roundtrips() {
@@ -1046,5 +1054,135 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(hotkeys.save_clip, "F8");
         hotkeys.validate().expect("default hotkeys must validate");
+    }
+
+    #[test]
+    fn custom_capture_options_roundtrip_without_snapping_to_presets() {
+        let mut cfg = AppConfig::default();
+        cfg.buffer.duration_secs = 137;
+        cfg.capture.fps = 72;
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 2560,
+            height: 1440,
+        };
+        cfg.encoder.bitrate_kbps = 13_500;
+        cfg.validate().expect("custom values must validate");
+        assert_eq!(
+            cfg.detect_quality_preset(),
+            None,
+            "custom values must not be reported as a built-in preset"
+        );
+
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize custom config");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize custom config");
+        assert_eq!(decoded.buffer.duration_secs, 137);
+        assert_eq!(decoded.capture.fps, 72);
+        assert_eq!(
+            decoded.capture.resolution,
+            ResolutionPreset::Custom {
+                width: 2560,
+                height: 1440
+            }
+        );
+        assert_eq!(decoded.encoder.bitrate_kbps, 13_500);
+        assert_eq!(decoded.detect_quality_preset(), None);
+        decoded
+            .validate()
+            .expect("round-tripped custom config must validate");
+
+        // Saving and loading from disk must preserve every custom value verbatim.
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        cfg.save(&path).expect("save custom config");
+        let loaded = AppConfig::load_or_default(&path).expect("load custom config");
+        assert_eq!(loaded, cfg);
+        assert_eq!(
+            loaded.capture.resolution,
+            ResolutionPreset::Custom {
+                width: 2560,
+                height: 1440
+            }
+        );
+    }
+
+    #[test]
+    fn preset_resolution_roundtrips_as_preset_not_custom() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_quality_preset(QualityPreset::High);
+
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize preset config");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize preset config");
+        assert_eq!(decoded.capture.resolution, ResolutionPreset::P1080);
+        assert_eq!(decoded.capture.fps, 60);
+        assert_eq!(decoded.detect_quality_preset(), Some(QualityPreset::High));
+        decoded.validate().expect("preset config must validate");
+    }
+
+    #[test]
+    fn custom_capture_values_validate_bounds_and_even_dimensions() {
+        let mut cfg = AppConfig::default();
+
+        cfg.buffer.duration_secs = MIN_REPLAY_DURATION_SECS - 1;
+        assert!(cfg.validate().is_err(), "duration below minimum rejected");
+        cfg.buffer.duration_secs = MAX_REPLAY_DURATION_SECS + 1;
+        assert!(cfg.validate().is_err(), "duration above maximum rejected");
+        cfg.buffer.duration_secs = MIN_REPLAY_DURATION_SECS;
+        assert!(cfg.validate().is_ok(), "minimum duration accepted");
+        cfg.buffer.duration_secs = MAX_REPLAY_DURATION_SECS;
+        assert!(cfg.validate().is_ok(), "maximum duration accepted");
+        cfg.buffer.duration_secs = 137;
+        assert!(
+            cfg.validate().is_ok(),
+            "arbitrary in-range duration accepted"
+        );
+
+        cfg.capture.fps = 0;
+        assert!(cfg.validate().is_err(), "zero fps rejected");
+        cfg.capture.fps = MAX_CAPTURE_FPS + 1;
+        assert!(cfg.validate().is_err(), "fps above maximum rejected");
+        cfg.capture.fps = MIN_CAPTURE_FPS;
+        assert!(cfg.validate().is_ok(), "minimum fps accepted");
+        cfg.capture.fps = 72;
+        assert!(cfg.validate().is_ok(), "arbitrary in-range fps accepted");
+
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: MIN_RESOLUTION_DIMENSION,
+            height: MIN_RESOLUTION_DIMENSION,
+        };
+        assert!(cfg.validate().is_ok(), "minimum custom resolution accepted");
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: MAX_RESOLUTION_WIDTH,
+            height: MAX_RESOLUTION_HEIGHT,
+        };
+        assert!(cfg.validate().is_ok(), "maximum custom resolution accepted");
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: MIN_RESOLUTION_DIMENSION - 2,
+            height: 1080,
+        };
+        assert!(cfg.validate().is_err(), "undersized custom width rejected");
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 2560,
+            height: MAX_RESOLUTION_HEIGHT + 2,
+        };
+        assert!(cfg.validate().is_err(), "oversized custom height rejected");
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 2561,
+            height: 1440,
+        };
+        assert!(cfg.validate().is_err(), "odd custom width rejected");
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 2560,
+            height: 1441,
+        };
+        assert!(cfg.validate().is_err(), "odd custom height rejected");
+
+        cfg.auto_compress_options.resolution = ResolutionPreset::Custom {
+            width: 1999,
+            height: 1119,
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "auto-compress custom resolution uses the same validation"
+        );
     }
 }

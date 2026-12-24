@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec, MAX_CAPTURE_FPS,
+    MAX_REPLAY_DURATION_SECS, MAX_RESOLUTION_HEIGHT, MAX_RESOLUTION_WIDTH, MIN_CAPTURE_FPS,
+    MIN_REPLAY_DURATION_SECS, MIN_RESOLUTION_DIMENSION,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -830,7 +832,7 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Replay duration",
-                    Some("Seconds kept in RAM with 0 B/s disk writes (5–300)"),
+                    Some("Any whole number of seconds kept in RAM (5–300 s, 0 B/s disk writes)"),
                     |ui| {
                         duration_input_control(
                             ui,
@@ -875,7 +877,7 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Output resolution",
-                    Some("GPU-scaled capture resolution, or a Custom size"),
+                    Some("Type any even width × height (64–7680 × 64–4320), or use native source size"),
                     |ui| {
                         resolution_input_control(
                             ui,
@@ -890,7 +892,7 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Frame rate",
-                    Some("Target capture and encode framerate (1–240)"),
+                    Some("Any whole frame rate 1–240 fps"),
                     |ui| {
                         fps_input_control(ui, "settings_frame_rate", &mut self.draft.capture.fps);
                     },
@@ -1404,7 +1406,7 @@ impl SettingsView {
                         components::settings_row(
                             ui,
                             "Resolution",
-                            Some("Scaling applied to compressed clips"),
+                            Some("Type any even width × height for compressed clips, or use native size"),
                             |ui| {
                                 resolution_input_control(
                                     ui,
@@ -2348,10 +2350,17 @@ fn help_hint(ui: &mut Ui, tooltip: &str) -> egui::Response {
     components::icon_widget(ui, Icon::Info, 14.0, TEXT_MUTED).on_hover_text(tooltip)
 }
 
+/// Inline warning icon shown next to a control whose draft value fails validation.
+fn invalid_value_hint(ui: &mut Ui, tooltip: &str) {
+    components::icon_widget(ui, Icon::AlertCircle, 14.0, STATUS_WARNING).on_hover_text(tooltip);
+}
+
 /// Replay duration input: precision slider + editable numeric field (`5..=300` seconds).
 ///
 /// Rendered into a right-aligned [`settings_row`] control column; the slider handles coarse
-/// adjustment while the field accepts any exact value in the valid range.
+/// adjustment while the field accepts any exact value in the valid range. Out-of-range typed
+/// values are retained (not silently clamped) and surfaced through an inline warning plus the
+/// sticky save bar's validation error until corrected.
 fn duration_input_control(ui: &mut Ui, id_salt: &str, secs: &mut u32) {
     ui.spacing_mut().item_spacing.x = SPACE_2;
     ui.label(
@@ -2359,22 +2368,34 @@ fn duration_input_control(ui: &mut Ui, id_salt: &str, secs: &mut u32) {
             .font(font_regular(12.0))
             .color(TEXT_MUTED),
     );
-    components::number_field(ui, (id_salt, "field"), secs, 5..=300, 56.0);
-    let mut slider_val = (*secs as f32).clamp(5.0, 300.0);
+    components::number_field(ui, (id_salt, "field"), secs, 0..=u32::MAX, 56.0);
+    if !(MIN_REPLAY_DURATION_SECS..=MAX_REPLAY_DURATION_SECS).contains(secs) {
+        invalid_value_hint(
+            ui,
+            "Replay duration must be 5–300 seconds; the typed value is kept and Save & Apply stays disabled until it is fixed",
+        );
+    }
+    let mut slider_val = (*secs as f32).clamp(
+        MIN_REPLAY_DURATION_SECS as f32,
+        MAX_REPLAY_DURATION_SECS as f32,
+    );
     if components::sleek_slider(
         ui,
         (id_salt, "slider"),
         &mut slider_val,
-        5.0..=300.0,
+        MIN_REPLAY_DURATION_SECS as f32..=MAX_REPLAY_DURATION_SECS as f32,
         SLIDER_WIDTH,
     )
     .changed()
     {
-        *secs = (slider_val.round() as u32).clamp(5, 300);
+        *secs =
+            (slider_val.round() as u32).clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS);
     }
 }
 
 /// Frame rate input: precision slider + editable numeric field (`1..=240` fps).
+///
+/// Out-of-range typed values are retained (not silently clamped) with an inline warning.
 fn fps_input_control(ui: &mut Ui, id_salt: &str, fps: &mut u32) {
     ui.spacing_mut().item_spacing.x = SPACE_2;
     ui.label(
@@ -2382,74 +2403,96 @@ fn fps_input_control(ui: &mut Ui, id_salt: &str, fps: &mut u32) {
             .font(font_regular(12.0))
             .color(TEXT_MUTED),
     );
-    components::number_field(ui, (id_salt, "field"), fps, 1..=240, 56.0);
-    let mut slider_val = (*fps as f32).clamp(1.0, 240.0);
+    components::number_field(ui, (id_salt, "field"), fps, 0..=u32::MAX, 56.0);
+    if !(MIN_CAPTURE_FPS..=MAX_CAPTURE_FPS).contains(fps) {
+        invalid_value_hint(
+            ui,
+            "Frame rate must be 1–240 fps; the typed value is kept and Save & Apply stays disabled until it is fixed",
+        );
+    }
+    let mut slider_val = (*fps as f32).clamp(MIN_CAPTURE_FPS as f32, MAX_CAPTURE_FPS as f32);
     if components::sleek_slider(
         ui,
         (id_salt, "slider"),
         &mut slider_val,
-        1.0..=240.0,
+        MIN_CAPTURE_FPS as f32..=MAX_CAPTURE_FPS as f32,
         SLIDER_WIDTH,
     )
     .changed()
     {
-        *fps = (slider_val.round() as u32).clamp(1, 240);
+        *fps = (slider_val.round() as u32).clamp(MIN_CAPTURE_FPS, MAX_CAPTURE_FPS);
     }
 }
 
-/// Resolution input: preset dropdown (Source / 1080p / 720p / Custom) plus editable
-/// width × height fields whenever `Custom` is selected.
+/// Resolution input: direct width × height entry plus a Native/Custom mode toggle.
 ///
-/// The Custom dropdown entry always carries the current custom dimensions so the popup
-/// checkmark stays in sync while the fields are edited.
+/// There is deliberately no preset dropdown gate: any even size inside the encoder-safe bounds
+/// can be typed, and editing either dimension switches the value to [`ResolutionPreset::Custom`].
+/// Selecting `Native` stores [`ResolutionPreset::Source`]; toggling back restores the last custom
+/// size (remembered in egui temporary memory) instead of snapping to a fixed preset.
 fn resolution_input_control(ui: &mut Ui, id_salt: &str, resolution: &mut ResolutionPreset) {
     ui.spacing_mut().item_spacing.x = SPACE_2;
-    let (custom_w, custom_h) = match *resolution {
-        ResolutionPreset::Custom { width, height } => (width, height),
-        _ => (1920, 1080),
-    };
-    let options = [
-        (ResolutionPreset::Source, "Source".to_string()),
-        (ResolutionPreset::P1080, "1080p".to_string()),
-        (ResolutionPreset::P720, "720p".to_string()),
-        (
-            ResolutionPreset::Custom {
-                width: custom_w,
-                height: custom_h,
-            },
-            "Custom".to_string(),
-        ),
-    ];
-    let selected_label = match *resolution {
-        ResolutionPreset::Source => "Source",
-        ResolutionPreset::P1080 => "1080p",
-        ResolutionPreset::P720 => "720p",
-        ResolutionPreset::Custom { .. } => "Custom",
-    };
-    let _ = components::dropdown_select(
-        ui,
-        (id_salt, "dropdown"),
-        resolution,
-        selected_label,
-        &options,
-        118.0,
-    );
 
-    if let ResolutionPreset::Custom { width, height } = *resolution {
-        let mut w = width;
-        let mut h = height;
-        // Right-to-left column: dropdown sits rightmost; fields extend to its left as W × H.
-        components::number_field(ui, (id_salt, "height"), &mut h, 64..=4320, 52.0);
-        ui.label(
-            RichText::new("×")
-                .font(font_regular(12.0))
-                .color(TEXT_MUTED),
-        );
-        components::number_field(ui, (id_salt, "width"), &mut w, 64..=7680, 52.0);
-        *resolution = ResolutionPreset::Custom {
-            width: w,
-            height: h,
+    let last_custom_id = ui.make_persistent_id((id_salt, "last_custom"));
+    let (last_w, last_h) = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<(u32, u32)>(last_custom_id))
+        .unwrap_or((1920, 1080));
+
+    let (mut width, mut height) = match *resolution {
+        ResolutionPreset::Custom { width, height } => (width, height),
+        ResolutionPreset::P1080 => (1920, 1080),
+        ResolutionPreset::P720 => (1280, 720),
+        ResolutionPreset::Source => (last_w, last_h),
+    };
+    let displayed = (width, height);
+
+    let mut native = matches!(*resolution, ResolutionPreset::Source);
+    if components::segmented_control(
+        ui,
+        (id_salt, "mode"),
+        &mut native,
+        &[(false, "Custom"), (true, "Native")],
+    ) {
+        *resolution = if native {
+            ResolutionPreset::Source
+        } else {
+            ResolutionPreset::Custom { width, height }
         };
+    }
+
+    // Right-to-left column: mode toggle sits rightmost; fields extend to its left as W × H.
+    // The field bounds are intentionally wider than the encoder-safe limits: invalid typed values
+    // are kept and flagged instead of being silently clamped to a different resolution.
+    let _ = components::number_field(ui, (id_salt, "height"), &mut height, 0..=u32::MAX, 52.0);
+    ui.label(
+        RichText::new("×")
+            .font(font_regular(12.0))
+            .color(TEXT_MUTED),
+    );
+    let _ = components::number_field(ui, (id_salt, "width"), &mut width, 0..=u32::MAX, 52.0);
+
+    // Editing either dimension opts out of a preset/source mode; matching values typed by hand
+    // are not snapped back to a built-in preset.
+    if (width, height) != displayed {
+        *resolution = ResolutionPreset::Custom { width, height };
+    }
+
+    if let ResolutionPreset::Custom {
+        width: custom_w,
+        height: custom_h,
+    } = *resolution
+    {
+        let in_bounds = (MIN_RESOLUTION_DIMENSION..=MAX_RESOLUTION_WIDTH).contains(&custom_w)
+            && (MIN_RESOLUTION_DIMENSION..=MAX_RESOLUTION_HEIGHT).contains(&custom_h);
+        if !in_bounds || custom_w % 2 != 0 || custom_h % 2 != 0 {
+            invalid_value_hint(
+                ui,
+                "Width must be 64–7680 and height 64–4320, both even; the size is kept as typed and Save & Apply stays disabled until it is fixed",
+            );
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(last_custom_id, (custom_w, custom_h)));
     }
 }
 
@@ -2495,10 +2538,9 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                             "auto-compress · ~{} MB target",
                             format_mb_compact(cfg.auto_compress_options.target_size_mb)
                         ),
-                        AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
-                            cfg.video_bitrate_kbps()
-                        ),
+                        AutoCompressMode::Advanced => {
+                            format!("auto-compress · {} kbps", cfg.video_bitrate_kbps())
+                        }
                     };
                     render_mono_code_pill(ui, &label);
                 }
@@ -3565,5 +3607,220 @@ mod tests {
             assert_eq!(view.draft.capture.fps, preset.fps());
             assert_eq!(view.draft.encoder.bitrate_kbps, preset.bitrate_kbps());
         }
+    }
+
+    #[test]
+    fn rendering_settings_preserves_arbitrary_capture_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let custom_resolution = ResolutionPreset::Custom {
+            width: 2560,
+            height: 1440,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.buffer.duration_secs = 137;
+        cfg.capture.fps = 72;
+        cfg.capture.resolution = custom_resolution;
+        cfg.encoder.bitrate_kbps = 13_500;
+        cfg.validate().expect("custom values must validate");
+
+        let status = NestripUiStatus::default();
+        let mut view = SettingsView::new(&cfg);
+        view.section = Section::Capture;
+
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 2400.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(BG_CANVAS))
+                    .show(ui, |ui| {
+                        let _ = view.show(ui, &cfg, &config_path, &status);
+                    });
+            });
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(view.draft.buffer.duration_secs, 137);
+        assert_eq!(view.draft.capture.fps, 72);
+        assert_eq!(view.draft.capture.resolution, custom_resolution);
+        assert_eq!(view.draft.encoder.bitrate_kbps, 13_500);
+        assert_eq!(
+            view.draft.detect_quality_preset(),
+            None,
+            "custom values must not be snapped to a built-in preset on render"
+        );
+    }
+
+    #[test]
+    fn duration_field_keeps_out_of_range_value_instead_of_silently_clamping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let cfg = AppConfig::default();
+        let status = NestripUiStatus::default();
+        let mut view = SettingsView::new(&cfg);
+        view.section = Section::Capture;
+
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+
+        let run_frame = |view: &mut SettingsView, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 2400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(BG_CANVAS))
+                    .show(ui, |ui| {
+                        let _ = view.show(ui, &cfg, &config_path, &status);
+                    });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run_frame(&mut view, Vec::new());
+        let out = run_frame(&mut view, Vec::new());
+        let duration_rect = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "30" => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("duration field text");
+
+        let center = duration_rect.center();
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut view,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        let key_event = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&mut view, vec![key_event(egui::Key::End)]);
+        for _ in 0..2 {
+            let _ = run_frame(&mut view, vec![key_event(egui::Key::Backspace)]);
+        }
+        let _ = run_frame(&mut view, vec![egui::Event::Text("999".to_string())]);
+
+        assert_eq!(
+            view.draft.buffer.duration_secs, 999,
+            "out-of-range duration must be kept so the user can see and fix it"
+        );
+        assert!(
+            validate_settings_draft(&view.draft).is_err(),
+            "out-of-range duration must block Save & Apply with a validation error"
+        );
+
+        // Re-rendering must not snap the invalid value back to the maximum.
+        let _ = run_frame(&mut view, Vec::new());
+        assert_eq!(view.draft.buffer.duration_secs, 999);
+    }
+
+    #[test]
+    fn resolution_fields_accept_arbitrary_custom_dimensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let cfg = AppConfig::default();
+        let status = NestripUiStatus::default();
+        let mut view = SettingsView::new(&cfg);
+        view.section = Section::Capture;
+
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+
+        let run_frame = |view: &mut SettingsView, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 2400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(BG_CANVAS))
+                    .show(ui, |ui| {
+                        let _ = view.show(ui, &cfg, &config_path, &status);
+                    });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run_frame(&mut view, Vec::new());
+        let out = run_frame(&mut view, Vec::new());
+
+        // The default P1080 width field renders its nominal width; click it to start editing.
+        let width_rect = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "1920" => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("width field text");
+        let center = width_rect.center();
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut view,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        let key_event = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&mut view, vec![key_event(egui::Key::End)]);
+        for _ in 0..4 {
+            let _ = run_frame(&mut view, vec![key_event(egui::Key::Backspace)]);
+        }
+        let _ = run_frame(&mut view, vec![egui::Event::Text("2560".to_string())]);
+
+        assert_eq!(
+            view.draft.capture.resolution,
+            ResolutionPreset::Custom {
+                width: 2560,
+                height: 1080
+            },
+            "typing a custom width must switch to ResolutionPreset::Custom"
+        );
     }
 }
