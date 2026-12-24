@@ -522,6 +522,98 @@ pub fn dropdown_select<T: Clone + PartialEq>(
     changed
 }
 
+/// Compact circular info button that opens a clickable, on-demand help popup.
+///
+/// Unlike hover-only hints, the button keeps a visible hairline outline at rest so the
+/// explanation is discoverable; the popup keeps long-form copy out of the default view.
+pub fn help_popup(
+    ui: &mut Ui,
+    id_salt: impl AsIdSalt,
+    tooltip: &str,
+    heading: &str,
+    body: &str,
+) -> Response {
+    const BUTTON_SIZE: f32 = 20.0;
+    const POPUP_WIDTH: f32 = 360.0;
+    const POPUP_PAD: f32 = 12.0;
+
+    let id = ui.make_persistent_id(id_salt);
+    let popup_id = id.with("help_popup");
+    let is_open = Popup::is_id_open(ui.ctx(), popup_id);
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_responsive(response.id.with("hover"), response.hovered());
+        let (fill, border, icon_col) = if is_open {
+            (ACCENT_SOFT, ACCENT_BORDER, ACCENT_HOVER)
+        } else {
+            (
+                BG_CONTROL.lerp_to_gamma(BG_CONTROL_HOVER, hover_t),
+                BORDER_SUBTLE.lerp_to_gamma(BORDER_HOVER, hover_t),
+                TEXT_SECONDARY.lerp_to_gamma(TEXT_PRIMARY, hover_t),
+            )
+        };
+
+        let radius = BUTTON_SIZE * 0.5;
+        let painter = ui.painter();
+        painter.circle(rect.center(), radius, fill, Stroke::new(1.0, border));
+        if response.has_focus() {
+            painter.circle_stroke(rect.center(), radius - 1.0, Stroke::new(1.5, BORDER_FOCUS));
+        }
+        paint_icon(
+            painter,
+            Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+            Icon::Info,
+            icon_col,
+            1.5,
+        );
+    }
+
+    let response = if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    };
+
+    let popup_frame = Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_HOVER))
+        .corner_radius(CORNER_PANEL)
+        .inner_margin(Margin::same(POPUP_PAD as i8))
+        .shadow(Shadow::NONE);
+
+    Popup::from_toggle_button_response(&response)
+        .id(popup_id)
+        .width(POPUP_WIDTH)
+        .gap(8.0)
+        .frame(popup_frame)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let content_w = POPUP_WIDTH - POPUP_PAD * 2.0;
+            ui.set_min_width(content_w);
+            ui.set_max_width(content_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(
+                RichText::new(heading)
+                    .font(font_medium(13.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new(body)
+                    .font(font_regular(12.0))
+                    .color(TEXT_SECONDARY),
+            );
+        });
+
+    response
+}
+
 /// Recessed rounded search input (`#121419`) with leading `Icon::Search` and trailing
 /// `Icon::Close` clear button when non-empty.
 pub fn search_input(ui: &mut Ui, query: &mut String, placeholder: &str, width: f32) -> Response {

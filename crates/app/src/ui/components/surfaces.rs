@@ -117,6 +117,28 @@ pub fn settings_row(
     description: Option<&str>,
     add_control: impl FnOnce(&mut Ui),
 ) {
+    settings_row_impl(ui, title, description, None, add_control);
+}
+
+/// Variant of [`settings_row`] with an always-visible muted note beneath the control column,
+/// used when a setting's effect is too important to hide in a hover-only tooltip.
+pub fn settings_row_with_note(
+    ui: &mut Ui,
+    title: &str,
+    description: Option<&str>,
+    note: &str,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    settings_row_impl(ui, title, description, Some(note), add_control);
+}
+
+fn settings_row_impl(
+    ui: &mut Ui,
+    title: &str,
+    description: Option<&str>,
+    note: Option<&str>,
+    add_control: impl FnOnce(&mut Ui),
+) {
     const ROW_PAD_Y: f32 = 10.0;
     ui.add_space(ROW_PAD_Y);
 
@@ -164,6 +186,17 @@ pub fn settings_row(
             add_control(ui);
         });
     });
+
+    if let Some(note) = note {
+        ui.add_space(3.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(note)
+                    .font(font_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        });
+    }
 
     ui.add_space(ROW_PAD_Y);
 }

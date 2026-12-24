@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -42,6 +42,10 @@ const HOTKEY_FIELD_WIDTH: f32 = 148.0;
 const HOTKEY_CLEAR_SLOT_WIDTH: f32 = 24.0;
 const HOTKEY_STATUS_SLOT_WIDTH: f32 = 34.0;
 const AUDIO_SUBROW_INDENT: f32 = 24.0;
+
+/// Long-form explanation opened from the keyframe interval info button, kept out of the
+/// default settings view so the row stays scannable.
+const KEYFRAME_INTERVAL_HELP: &str = "Keyframes (IDR frames) are complete pictures stored independently of other frames; everything between them is stored as deltas.\n\n• Shorter interval: more keyframes → faster seeking and lossless trims that land closer to the requested cut, but larger files.\n• Longer interval: fewer keyframes → smaller files, but seeking and lossless trims snap to coarser boundaries.\n\nBecause cliprs snaps lossless trims to keyframes, this interval bounds trim precision. 1–2s is recommended for screen recording.";
 
 /// Live `nest.rip` account and folder state displayed inside the Cloud Upload settings card.
 #[derive(Debug, Clone, Default)]
@@ -956,10 +960,11 @@ impl SettingsView {
                 components::settings_divider(ui);
 
                 // 7. Keyframe interval
-                components::settings_row(
+                components::settings_row_with_note(
                     ui,
                     "Keyframe interval",
                     Some("How often full (IDR) keyframes are encoded"),
+                    "Lossless trims snap to keyframes · 1–2s recommended",
                     |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
                         let _ = components::segmented_control(
@@ -968,7 +973,13 @@ impl SettingsView {
                             &mut self.draft.encoder.keyframe_interval_secs,
                             &[(1, "1s"), (2, "2s")],
                         );
-                        help_hint(ui, "Keyframes (IDR frames) are complete pictures stored independently of other frames; everything between them is stored as deltas.\n\n• Shorter interval: more keyframes → instant seeking and frame-accurate lossless trimming at finer boundaries, but larger files.\n• Longer interval: fewer keyframes → smaller files, but seeking and lossless trims snap to coarser boundaries.\n\ncliprs saves and trims clips losslessly at keyframe boundaries, so this interval caps how precise a trim can be. 1–2s is recommended for screen recording.");
+                        components::help_popup(
+                            ui,
+                            "settings_keyframe_interval_help",
+                            "Explain keyframe interval",
+                            "About keyframe intervals",
+                            KEYFRAME_INTERVAL_HELP,
+                        );
                     },
                 );
                 components::settings_divider(ui);
@@ -2343,11 +2354,6 @@ fn render_hotkey_settings_row(
     changed
 }
 
-/// Small muted info icon with a multi-line hover tooltip for contextual setting help.
-fn help_hint(ui: &mut Ui, tooltip: &str) -> egui::Response {
-    components::icon_widget(ui, Icon::Info, 14.0, TEXT_MUTED).on_hover_text(tooltip)
-}
-
 /// Replay duration input: precision slider + editable numeric field (`5..=300` seconds).
 ///
 /// Rendered into a right-aligned [`settings_row`] control column; the slider handles coarse
@@ -2495,10 +2501,9 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                             "auto-compress · ~{} MB target",
                             format_mb_compact(cfg.auto_compress_options.target_size_mb)
                         ),
-                        AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
-                            cfg.video_bitrate_kbps()
-                        ),
+                        AutoCompressMode::Advanced => {
+                            format!("auto-compress · {} kbps", cfg.video_bitrate_kbps())
+                        }
                     };
                     render_mono_code_pill(ui, &label);
                 }
