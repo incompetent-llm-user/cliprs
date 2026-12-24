@@ -960,20 +960,21 @@ impl VideoEncoder for MfVideoEncoder {
             select_and_activate_mft(config.codec, config.preference)?;
         let activate_guard = ActivateShutdownGuard::new(activate_raw);
 
-        // Warn loudly when a hardware-preferring configuration lands on a software MFT:
-        // the user asked for hardware (or Auto) but no usable hardware encoder exists
-        // for this codec on the present GPUs.
+        // Warn when a hardware-preferring configuration lands on a software MFT.
+        // The user-facing notice is AV1-specific (H.264/HEVC users are not shown an
+        // AV1 software-encoding warning) and uses the software MFT actually selected
+        // plus detected DXGI adapters rather than a GPU model allow-list.
         self.fallback_notice = None;
         if !info.is_hardware && config.preference != EncoderPreference::Software {
-            let notice = build_software_fallback_notice(config.codec, &info.friendly_name);
+            let notice = build_av1_software_fallback_notice(config.codec, &info.friendly_name);
             warn!(
                 encoder = %info.friendly_name,
                 codec = %config.codec,
                 preference = %config.preference,
-                notice = %notice,
+                notice = notice.as_deref().unwrap_or("<not surfaced for this codec>"),
                 "hardware encoder unavailable; falling back to software encoding"
             );
-            self.fallback_notice = Some(notice);
+            self.fallback_notice = notice;
         }
 
         // Unlock async hardware MFT if required by Media Foundation.
@@ -1322,21 +1323,20 @@ impl VideoEncoder for MfVideoEncoder {
 }
 
 /// Build the user-facing warning shown when a hardware-preferring encoder configuration
-/// falls back to a software MFT because no hardware encoder supports the codec.
-fn build_software_fallback_notice(codec: VideoCodec, encoder_name: &str) -> String {
-    let base = format!(
-        "No hardware {} encoder is available on this system; using software encoder \
-         \"{encoder_name}\" (CPU-heavy, higher power draw, may drop frames).",
-        codec.display_label()
-    );
-    if codec == VideoCodec::Av1 {
-        format!(
-            "{base} Hardware AV1 encoding requires an NVIDIA RTX 40-series or newer, \
-             AMD RX 7000-series or newer, or Intel Arc GPU with current drivers."
-        )
-    } else {
-        base
+/// falls back to a software MFT because no usable hardware AV1 encoder supports the codec.
+///
+/// Returns `None` for codecs without a warning (H.264/HEVC) and lets the shared encoder
+/// helper explain the fallback using the software MFT actually selected plus the DXGI
+/// adapters detected on this system.
+fn build_av1_software_fallback_notice(codec: VideoCodec, encoder_name: &str) -> Option<String> {
+    if codec != VideoCodec::Av1 {
+        return None;
     }
+    let gpus = crate::detected_gpu_summary();
+    Some(crate::av1_software_encoding_message(
+        encoder_name,
+        gpus.as_deref(),
+    ))
 }
 
 /// Strip optional IVF (`DKIF`) file/frame headers emitted by some Windows AV1 MFTs (such as

@@ -82,6 +82,7 @@ pub enum ActiveTab {
 enum ToastKind {
     Success,
     Info,
+    Warning,
     Error,
 }
 
@@ -776,13 +777,14 @@ impl CliprsApp {
         if let Some(reason) = fallback {
             if self.encoder_fallback_toasted.as_deref() != Some(reason.as_str()) {
                 self.encoder_fallback_toasted = Some(reason.clone());
-                self.show_toast(ToastKind::Error, reason);
+                self.show_toast(ToastKind::Warning, reason);
             }
         }
     }
 
     fn show_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
         let duration = match kind {
+            ToastKind::Warning => Duration::from_secs(8),
             ToastKind::Error => Duration::from_secs(6),
             ToastKind::Success | ToastKind::Info => Duration::from_secs(4),
         };
@@ -1941,6 +1943,7 @@ impl CliprsApp {
         let (icon, icon_color, border_color) = match toast.kind {
             ToastKind::Success => (Icon::Check, STATUS_LIVE, STATUS_LIVE_BORDER),
             ToastKind::Info => (Icon::Sparkles, ACCENT, ACCENT_BORDER),
+            ToastKind::Warning => (Icon::AlertCircle, STATUS_WARNING, STATUS_WARNING_BORDER),
             ToastKind::Error => (Icon::AlertCircle, DESTRUCTIVE, DESTRUCTIVE_BORDER),
         };
         let message = toast.message.clone();

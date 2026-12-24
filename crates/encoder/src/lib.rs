@@ -198,6 +198,74 @@ fn pure_rust_h264_descriptor() -> EncoderDescriptor {
     }
 }
 
+/// Names of the physically present GPU adapters detected by the platform backend.
+///
+/// On Windows this comes from DXGI adapter enumeration (the same data that gates
+/// NVENC/AMF/QuickSync MFTs). Other platforms return `None`.
+#[cfg(target_os = "windows")]
+pub fn detected_gpu_summary() -> Option<String> {
+    GpuVendorPresence::cached().hardware_adapter_summary()
+}
+
+/// Non-Windows platforms have no DXGI adapter enumeration; callers fall back to
+/// enumeration-only warning text.
+#[cfg(not(target_os = "windows"))]
+pub fn detected_gpu_summary() -> Option<String> {
+    None
+}
+
+/// Decide whether to show the non-blocking "AV1 will be encoded in software" warning.
+///
+/// The decision is driven by the encoders actually enumerated for the codec plus the
+/// user's preference — never by hardcoded GPU model lists:
+///
+/// - Only AV1 triggers the warning; H.264/HEVC always return `None`.
+/// - A hardware AV1 descriptor suppresses it, so a hybrid system with an AV1-capable
+///   iGPU/dGPU never shows a false warning.
+/// - At least one software AV1 encoder must exist; otherwise AV1 recording would fail
+///   instead of silently falling back, and claiming software encoding would be wrong.
+/// - Only [`EncoderPreference::Auto`] triggers it: an explicit `Software` preference is
+///   opt-in, and an explicit hardware vendor that cannot encode AV1 errors out before
+///   recording rather than silently using software.
+pub fn av1_software_encoding_warning(
+    codec: VideoCodec,
+    preference: EncoderPreference,
+    encoders: &[EncoderDescriptor],
+    detected_gpus: Option<&str>,
+) -> Option<String> {
+    if codec != VideoCodec::Av1 || preference != EncoderPreference::Auto {
+        return None;
+    }
+    if encoders
+        .iter()
+        .any(|enc| enc.is_hardware && enc.codec == codec)
+    {
+        return None;
+    }
+    let software = encoders
+        .iter()
+        .find(|enc| !enc.is_hardware && enc.codec == codec)?;
+    Some(av1_software_encoding_message(&software.name, detected_gpus))
+}
+
+/// User-facing text for the AV1 software-encoding warning.
+///
+/// Shared by the settings UI (before recording starts) and the Windows Media
+/// Foundation encoder (when a hardware-preferring configuration actually lands on a
+/// software MFT). `detected_gpus` is a display summary of physically present adapters.
+pub fn av1_software_encoding_message(encoder_name: &str, detected_gpus: Option<&str>) -> String {
+    let gpu_reason = match detected_gpus.map(str::trim).filter(|gpus| !gpus.is_empty()) {
+        Some(gpus) => format!("Detected GPU(s): {gpus}."),
+        None => "No GPU with a hardware AV1 encoder was detected.".to_string(),
+    };
+    format!(
+        "AV1 is selected, but no usable hardware AV1 encoder was found. {gpu_reason} \
+         cliprs will use the software encoder \"{encoder_name}\", which runs on the CPU and \
+         can cause high CPU usage, dropped frames, and increased power draw. Hardware AV1 \
+         encoding needs a GPU with native AV1 support and current drivers."
+    )
+}
+
 /// Construct the best platform [`VideoEncoder`] for `config`.
 ///
 /// - **Windows**: returns a [`windows::MfVideoEncoder`] sharing `d3d11_device` (when supplied
@@ -327,5 +395,163 @@ mod tests {
         assert!(!packets.is_empty());
         assert!(packets.iter().any(|p| p.is_keyframe));
         assert!(enc.codec_config().is_some());
+    }
+
+    fn descriptor(
+        codec: VideoCodec,
+        vendor: EncoderVendor,
+        preference: EncoderPreference,
+        is_hardware: bool,
+        name: &str,
+    ) -> EncoderDescriptor {
+        EncoderDescriptor {
+            id: format!("test-{}-{}", codec.as_str(), vendor.slug()),
+            name: name.to_string(),
+            codec,
+            vendor,
+            preference,
+            is_hardware,
+        }
+    }
+
+    #[test]
+    fn av1_warning_uses_enumerated_software_encoder_when_no_hardware_av1() {
+        let encoders = vec![descriptor(
+            VideoCodec::Av1,
+            EncoderVendor::Software,
+            EncoderPreference::Software,
+            false,
+            "Microsoft AV1 Video Encoder MFT",
+        )];
+        let warning = av1_software_encoding_warning(
+            VideoCodec::Av1,
+            EncoderPreference::Auto,
+            &encoders,
+            Some("NVIDIA GeForce RTX 3070, Intel UHD Graphics 770"),
+        )
+        .expect("software AV1 fallback must warn");
+
+        assert!(warning.contains("Microsoft AV1 Video Encoder MFT"));
+        assert!(warning.contains("CPU"));
+        assert!(warning.contains("dropped frames"));
+        assert!(warning.contains("NVIDIA GeForce RTX 3070"));
+        // Detection comes from enumerated encoders/adapter names, not a GPU generation allow-list.
+        assert!(!warning.contains("RTX 40-series"));
+        assert!(!warning.contains("RX 7000-series"));
+    }
+
+    #[test]
+    fn av1_warning_suppressed_when_hardware_av1_available() {
+        let encoders = vec![
+            descriptor(
+                VideoCodec::Av1,
+                EncoderVendor::QuickSync,
+                EncoderPreference::QuickSync,
+                true,
+                "Intel Arc AV1 Encoder MFT",
+            ),
+            descriptor(
+                VideoCodec::Av1,
+                EncoderVendor::Software,
+                EncoderPreference::Software,
+                false,
+                "Microsoft AV1 Video Encoder MFT",
+            ),
+        ];
+        assert_eq!(
+            av1_software_encoding_warning(
+                VideoCodec::Av1,
+                EncoderPreference::Auto,
+                &encoders,
+                Some("NVIDIA GeForce RTX 3070, Intel Arc A770"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn av1_warning_suppressed_for_h264_and_hevc() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let encoders = vec![descriptor(
+                codec,
+                EncoderVendor::Software,
+                EncoderPreference::Software,
+                false,
+                "Software Encoder MFT",
+            )];
+            assert_eq!(
+                av1_software_encoding_warning(
+                    codec,
+                    EncoderPreference::Auto,
+                    &encoders,
+                    Some("NVIDIA GeForce RTX 3070"),
+                ),
+                None,
+                "{codec:?} must never show the AV1 software warning"
+            );
+        }
+    }
+
+    #[test]
+    fn av1_warning_suppressed_without_software_encoder() {
+        // No AV1 encoder at all: recording fails instead of using software, so the
+        // "software encoding will be used" claim would be a false positive.
+        assert_eq!(
+            av1_software_encoding_warning(
+                VideoCodec::Av1,
+                EncoderPreference::Auto,
+                &[],
+                Some("NVIDIA GeForce RTX 3070"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn av1_warning_suppressed_for_explicit_preferences() {
+        let encoders = vec![descriptor(
+            VideoCodec::Av1,
+            EncoderVendor::Software,
+            EncoderPreference::Software,
+            false,
+            "Microsoft AV1 Video Encoder MFT",
+        )];
+        for preference in [
+            EncoderPreference::Software,
+            EncoderPreference::Nvenc,
+            EncoderPreference::Amf,
+            EncoderPreference::QuickSync,
+        ] {
+            assert_eq!(
+                av1_software_encoding_warning(
+                    VideoCodec::Av1,
+                    preference,
+                    &encoders,
+                    Some("NVIDIA GeForce RTX 3070"),
+                ),
+                None,
+                "explicit {preference} is not an automatic software fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn av1_warning_without_gpu_summary_mentions_no_gpu() {
+        let encoders = vec![descriptor(
+            VideoCodec::Av1,
+            EncoderVendor::Software,
+            EncoderPreference::Software,
+            false,
+            "Microsoft AV1 Video Encoder MFT",
+        )];
+        let warning = av1_software_encoding_warning(
+            VideoCodec::Av1,
+            EncoderPreference::Auto,
+            &encoders,
+            None,
+        )
+        .expect("software AV1 fallback must warn");
+        assert!(warning.contains("No GPU with a hardware AV1 encoder was detected"));
+        assert!(warning.contains("software encoder"));
     }
 }

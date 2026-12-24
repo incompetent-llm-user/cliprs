@@ -195,6 +195,22 @@ impl GpuVendorPresence {
         }
     }
 
+    /// Comma-separated names of physical (non-software) adapters, or `None` when
+    /// DXGI reported no physical adapters.
+    pub fn hardware_adapter_summary(&self) -> Option<String> {
+        let names: Vec<&str> = self
+            .adapters
+            .iter()
+            .filter(|a| !a.is_software)
+            .map(|a| a.name.as_str())
+            .collect();
+        if names.is_empty() {
+            None
+        } else {
+            Some(names.join(", "))
+        }
+    }
+
     /// Human-readable summary of detected adapters for diagnostics (`cliprs info`).
     pub fn summary(&self) -> String {
         if self.adapters.is_empty() {

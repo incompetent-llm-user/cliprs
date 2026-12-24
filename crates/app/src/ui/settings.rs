@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec,
 };
-use cliprs_encoder::{available_encoders, EncoderDescriptor};
+use cliprs_encoder::{
+    av1_software_encoding_warning, available_encoders, detected_gpu_summary, EncoderDescriptor,
+};
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, RichText,
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -698,6 +700,18 @@ impl SettingsView {
             .collect();
         let selected_encoder_label =
             encoder_preference_label(self.draft.encoder.preference, detected);
+        // Capability-based AV1 warning: only when Auto would actually use a software
+        // encoder because no hardware AV1 encoder was enumerated. The GPU names come
+        // from DXGI adapter enumeration, not a hardcoded model allow-list.
+        let av1_software_warning = {
+            let gpu_summary = detected_gpu_summary();
+            av1_software_encoding_warning(
+                self.draft.encoder.codec,
+                self.draft.encoder.preference,
+                detected,
+                gpu_summary.as_deref(),
+            )
+        };
 
         let mut rescan_displays_requested = false;
         let mut target_options: Vec<(CaptureTarget, String)> = Vec::new();
@@ -990,6 +1004,11 @@ impl SettingsView {
                         );
                     },
                 );
+
+                if let Some(warning) = av1_software_warning.as_deref() {
+                    ui.add_space(SPACE_3);
+                    render_inline_warning_banner(ui, warning);
+                }
             },
         );
 
