@@ -842,7 +842,7 @@ impl HotkeyManager {
         let prev_snapshot = self.by_action.clone();
 
         // Unregister any action whose binding is changing or being cleared before registering new
-        // bindings so swaps across actions (e.g. "Use default") never self-conflict.
+        // bindings so swaps across actions (e.g. "Reset") never self-conflict.
         for (action, target) in &desired {
             let is_unchanged = match (self.by_action.get(action), target) {
                 (Some((_, cur_hk)), Some((_, new_hk))) => cur_hk.id() == new_hk.id(),

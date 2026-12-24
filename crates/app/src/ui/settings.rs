@@ -1164,7 +1164,7 @@ impl SettingsView {
             |ui| {
                 if components::ghost_button(ui, Some(Icon::RotateCcw), reset_label)
                     .on_hover_text(format!(
-                        "Restore platform default bindings (Save clip: {DEFAULT_SAVE_CLIP_HOTKEY})"
+                        "Reset hotkeys to platform defaults (Save clip: {DEFAULT_SAVE_CLIP_HOTKEY})"
                     ))
                     .clicked()
                 {
@@ -3352,7 +3352,7 @@ mod tests {
             _ => None,
         });
         let reset_applied =
-            reset_applied.expect("clicking Use default must emit ApplyHotkeys immediately");
+            reset_applied.expect("clicking Reset must emit ApplyHotkeys immediately");
         assert_eq!(reset_applied.save_clip, DEFAULT_SAVE_CLIP_HOTKEY);
         cfg.hotkeys = reset_applied;
 
