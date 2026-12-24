@@ -32,8 +32,10 @@ jobs:
             label: Windows MSVC
           - os: ubuntu-24.04
             label: Linux x64
-          - os: macos-latest
-            label: macOS
+          # Use the Intel image deliberately: GitHub's arm64 macOS runners are
+          # capacity-constrained and can fail to acquire a runner entirely.
+          - os: macos-15-intel
+            label: macOS 15 (x64)
 
     steps:
       - name: Checkout repository
