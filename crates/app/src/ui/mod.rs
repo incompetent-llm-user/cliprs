@@ -192,6 +192,37 @@ struct BgDispatchContext {
     egui_ctx: Context,
 }
 
+/// Choose one wgpu backend for the desktop GUI instead of letting `eframe` enumerate every
+/// available backend (which loads each vendor driver into the process).
+///
+/// An explicit `WGPU_BACKEND` override is respected. On Windows, the default is D3D12 (a single
+/// backend, including its WARP software fallback). This deliberately avoids Vulkan by default:
+/// the egui-wgpu 0.38.1 idle device-loss panic (emilk/egui#8450) has been reported on Vulkan,
+/// and stability takes priority over the extra idle memory Vulkan saves. Users who prefer
+/// Vulkan can opt in with `WGPU_BACKEND=vulkan`.
+fn preferred_wgpu_backends() -> Option<eframe::wgpu::Backends> {
+    pick_wgpu_backends(eframe::wgpu::Backends::from_env())
+}
+
+/// Pure backend-selection policy used by [`preferred_wgpu_backends`] and unit tests.
+fn pick_wgpu_backends(
+    env_override: Option<eframe::wgpu::Backends>,
+) -> Option<eframe::wgpu::Backends> {
+    if env_override.is_some() {
+        return env_override;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Some(eframe::wgpu::Backends::DX12)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Launch the native `eframe` / `egui` `cliprs` desktop application.
 pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
     // Persist initial default config on first run so users can inspect or edit config.toml.
@@ -225,6 +256,45 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         centered: true,
         ..Default::default()
     };
+
+    // Favor memory over allocation performance for the GUI device. wgpu's default
+    // `MemoryHints::Performance` lets the Vulkan/D3D12 backends sub-allocate large device
+    // memory blocks (measured ~170-180 MB private bytes on the reporter's AMD GPU) for the
+    // handful of tiny egui textures/buffers this UI uses. `MemoryUsage` keeps the same
+    // rendering path/backend but requests small blocks, which is appropriate for an
+    // idle-heavy desktop UI that shares the GPU with game capture.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
+        native_options.wgpu_options.wgpu_setup
+    {
+        let base_device_descriptor = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base_device_descriptor(adapter);
+            descriptor.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+            descriptor
+        });
+    }
+
+    // Pin the GUI to a single wgpu backend. eframe's default (`PRIMARY | GL`) creates
+    // instances for Vulkan, D3D12 *and* OpenGL, which forces the AMD/NVIDIA/Intel Vulkan,
+    // D3D12 and OpenGL driver DLLs into the process at once even though only one renders.
+    // On the reporter's AMD RX 6700 XT that idle baseline alone costs ~82 MB private /
+    // ~71 MB working set (three drivers resident: amdvlk64, amdxc64, atio6axx).
+    //
+    // DX12 is deliberately the Windows default: Vulkan is the backend associated with the
+    // captured egui-wgpu 0.38.1 device-loss panic (emilk/egui#8450), so crash hardening wins
+    // over Vulkan's ~100 MB lower idle private footprint. `WGPU_BACKEND` remains an explicit
+    // escape hatch for users who want Vulkan (or to force another backend).
+    if let Some(backends) = preferred_wgpu_backends() {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
+            native_options.wgpu_options.wgpu_setup
+        {
+            setup.instance_descriptor.backends = backends;
+        }
+        tracing::info!(
+            backends = ?backends,
+            "pinned native GUI to a single wgpu backend to avoid loading unused GPU drivers"
+        );
+    }
 
     // GPU memory-pressure hardening (see ARCHITECTURE.md "GPU device loss
     // mitigation"): cap the presentation engine at one queued frame instead of
@@ -501,7 +571,7 @@ impl CliprsApp {
             last_error: None,
         };
 
-        let mut settings = SettingsView::new(&config);
+        let mut settings = SettingsView::new_deferred(&config);
         settings.sync_nestrip_credentials(&nestrip_credentials);
 
         // 7. Spawn the always-alive background event dispatcher thread (`cliprs-bg-dispatch`)
@@ -3908,6 +3978,25 @@ mod tests {
             resolve_audio_status_label(Some(&stats), &audio_cfg, true),
             ("Audio: off".to_string(), false)
         );
+    }
+
+    #[test]
+    fn wgpu_backend_selection_uses_override_and_defaults_to_dx12_on_windows() {
+        let override_backends = eframe::wgpu::Backends::VULKAN;
+        assert_eq!(
+            pick_wgpu_backends(Some(override_backends)),
+            Some(override_backends)
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(pick_wgpu_backends(None), Some(eframe::wgpu::Backends::DX12));
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(pick_wgpu_backends(None), None);
+        }
     }
 
     #[test]

@@ -32,6 +32,13 @@ use crate::ui::theme::{
 /// Maximum pixel width for cached library card thumbnails.
 pub const THUMBNAIL_MAX_WIDTH: u32 = 320;
 
+/// Byte budget for resident library thumbnail GPU textures (320px cards are ~225 KiB each).
+///
+/// Thumbnails are only decoded/uploaded for cards that actually become visible and the
+/// least-recently-used textures are evicted once this budget is exceeded, so a library with
+/// thousands of clips cannot pin hundreds of megabytes of textures at idle.
+const THUMBNAIL_TEXTURE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+
 const TOP_BAR_HEIGHT: f32 = 76.0;
 const GRID_GAP: f32 = SPACE_4;
 const GRID_MIN_CARD_WIDTH: f32 = 264.0;
@@ -66,6 +73,104 @@ pub enum ThumbnailState {
     Pending,
     Ready,
     Failed,
+}
+
+/// Bounded, access-ordered cache of library thumbnail GPU textures.
+struct ThumbnailTextureCache {
+    entries: HashMap<String, CachedThumbnail>,
+    budget_bytes: usize,
+    frame: u64,
+}
+
+struct CachedThumbnail {
+    texture: TextureHandle,
+    bytes: usize,
+    last_used_frame: u64,
+}
+
+impl ThumbnailTextureCache {
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            budget_bytes,
+            frame: 0,
+        }
+    }
+
+    /// Advance the access clock once per rendered library frame.
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Look up a texture and mark it as used in the current frame.
+    fn get(&mut self, key: &str) -> Option<&TextureHandle> {
+        let frame = self.frame;
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used_frame = frame;
+            &entry.texture
+        })
+    }
+
+    fn insert(&mut self, key: String, texture: TextureHandle) {
+        let bytes = texture.byte_size();
+        let last_used_frame = self.frame;
+        let protected_key = key.clone();
+        self.entries.insert(
+            key,
+            CachedThumbnail {
+                texture,
+                bytes,
+                last_used_frame,
+            },
+        );
+        self.evict_to_budget(Some(&protected_key));
+    }
+
+    fn remove(&mut self, key: &str) -> Option<TextureHandle> {
+        self.entries.remove(key).map(|entry| entry.texture)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|key, _| keep(key));
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.values().map(|entry| entry.bytes).sum()
+    }
+
+    /// Evict least-recently-used textures until the byte budget is met.
+    ///
+    /// The texture that was just inserted is protected so it always remains available for its
+    /// first paint; every other texture is eligible, which keeps the cache bounded even when
+    /// thumbnail results arrive while the library view is not rendering (so the access clock is
+    /// not advancing).
+    fn evict_to_budget(&mut self, protected_key: Option<&str>) {
+        let mut total = self.total_bytes();
+        if total <= self.budget_bytes {
+            return;
+        }
+
+        let mut candidates: Vec<(String, u64)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| Some(key.as_str()) != protected_key)
+            .map(|(key, entry)| (key.clone(), entry.last_used_frame))
+            .collect();
+        candidates.sort_by_key(|(_, last_used)| *last_used);
+
+        for (key, _) in candidates {
+            if total <= self.budget_bytes {
+                break;
+            }
+            if let Some(removed) = self.entries.remove(&key) {
+                total = total.saturating_sub(removed.bytes);
+            }
+        }
+    }
 }
 
 /// Indexed clip entry combining filesystem metadata and pure-Rust MP4 probe info.
@@ -136,7 +241,7 @@ enum CardOutcome {
 /// Asynchronous clip library manager and UI state.
 pub struct ClipLibrary {
     clips: Vec<LibraryClip>,
-    textures: HashMap<String, TextureHandle>,
+    textures: ThumbnailTextureCache,
     requested_thumbs: HashSet<String>,
     search_query: String,
     focus_search_next_frame: bool,
@@ -174,7 +279,7 @@ impl ClipLibrary {
 
         Self {
             clips: Vec::new(),
-            textures: HashMap::new(),
+            textures: ThumbnailTextureCache::new(THUMBNAIL_TEXTURE_BUDGET_BYTES),
             requested_thumbs: HashSet::new(),
             search_query: String::new(),
             focus_search_next_frame: false,
@@ -487,9 +592,9 @@ impl ClipLibrary {
                     }
                     if self.textures.contains_key(&clip.cache_key) {
                         clip.thumbnail_state = ThumbnailState::Ready;
-                    } else {
-                        self.enqueue_thumbnail(&clip, ctx);
                     }
+                    // Thumbnails are decoded lazily by `show` for cards in the viewport; the
+                    // scanner never eagerly extracts/uploads a texture for the whole library.
                     if self.stream_during_scan {
                         self.pending_scan_clips.push(*clip.clone());
                         self.clips.push(*clip);
@@ -508,7 +613,7 @@ impl ClipLibrary {
                     // Drop orphaned textures for deleted/replaced clips to keep RAM lean.
                     let valid_keys: HashSet<&str> =
                         self.clips.iter().map(|c| c.cache_key.as_str()).collect();
-                    self.textures.retain(|k, _| valid_keys.contains(k.as_str()));
+                    self.textures.retain(|k| valid_keys.contains(k));
                     self.requested_thumbs
                         .retain(|k| valid_keys.contains(k.as_str()));
 
@@ -579,10 +684,12 @@ impl ClipLibrary {
         }
     }
 
-    fn enqueue_thumbnail(&mut self, clip: &LibraryClip, ctx: &Context) {
-        if self.requested_thumbs.contains(&clip.cache_key)
-            || self.textures.contains_key(&clip.cache_key)
-        {
+    fn enqueue_thumbnail(&mut self, clip_idx: usize, ctx: &Context) {
+        let Some(clip) = self.clips.get(clip_idx) else {
+            return;
+        };
+        let cache_key = clip.cache_key.clone();
+        if self.requested_thumbs.contains(&cache_key) || self.textures.contains_key(&cache_key) {
             return;
         }
         let Some(ref tx) = self.thumb_job_tx else {
@@ -593,11 +700,13 @@ impl ClipLibrary {
         } else {
             0.0
         };
-        self.requested_thumbs.insert(clip.cache_key.clone());
+        let clip_path = clip.metadata.path.clone();
+        let thumb_path = clip.thumbnail_path.clone();
+        self.requested_thumbs.insert(cache_key.clone());
         let _ = tx.send(ThumbJob {
-            cache_key: clip.cache_key.clone(),
-            clip_path: clip.metadata.path.clone(),
-            thumb_path: clip.thumbnail_path.clone(),
+            cache_key,
+            clip_path,
+            thumb_path,
             seek_secs,
             ctx: ctx.clone(),
         });
@@ -676,6 +785,14 @@ impl ClipLibrary {
                 let mut delete_request: Option<(PathBuf, String)> = None;
                 let mut rename_request: Option<(PathBuf, String)> = None;
 
+                // Split borrows: cards read clip metadata while the texture cache is mutated to
+                // record LRU access. Missing thumbnails for visible cards are collected and
+                // enqueued after the scroll area closure.
+                let clips = &self.clips;
+                let textures = &mut self.textures;
+                textures.begin_frame();
+                let mut visible_missing: Vec<usize> = Vec::new();
+
                 ScrollArea::vertical()
                     .id_salt("clip_library_grid_scroll")
                     .auto_shrink([false, false])
@@ -701,8 +818,7 @@ impl ClipLibrary {
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(GRID_GAP, 0.0);
                                         for &clip_idx in row_indices {
-                                            let clip = &self.clips[clip_idx];
-                                            let texture = self.textures.get(&clip.cache_key);
+                                            let clip = &clips[clip_idx];
                                             let compress_progress = active_jobs
                                                 .compressing
                                                 .filter(|(p, _)| *p == clip.metadata.path.as_path())
@@ -718,6 +834,28 @@ impl ClipLibrary {
                                                 |ui| {
                                                     ui.set_width(card_width);
                                                     ui.set_max_width(card_width);
+                                                    let card_size = Vec2::new(
+                                                        card_width,
+                                                        (card_width / TARGET_THUMB_ASPECT).round()
+                                                            + CARD_FOOTER_HEIGHT,
+                                                    );
+                                                    let card_rect = Rect::from_min_size(
+                                                        ui.cursor().min,
+                                                        card_size,
+                                                    );
+                                                    if !ui.is_rect_visible(card_rect) {
+                                                        // Preserve grid layout without touching the
+                                                        // thumbnail cache for offscreen rows.
+                                                        ui.allocate_exact_size(
+                                                            card_size,
+                                                            Sense::hover(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let texture = textures.get(&clip.cache_key);
+                                                    if texture.is_none() {
+                                                        visible_missing.push(clip_idx);
+                                                    }
                                                     if let Some(outcome) = render_clip_card(
                                                         ui,
                                                         clip,
@@ -753,6 +891,12 @@ impl ClipLibrary {
                                 }
                             });
                     });
+
+                for clip_idx in visible_missing {
+                    if !self.textures.contains_key(&self.clips[clip_idx].cache_key) {
+                        self.enqueue_thumbnail(clip_idx, ui.ctx());
+                    }
+                }
 
                 if let Some(req) = delete_request {
                     self.pending_delete = Some(req);
@@ -2159,5 +2303,64 @@ mod tests {
         assert!(!is_indexable_mp4(&part_mp4));
         assert!(!is_indexable_mp4(&part_webm));
         assert!(!is_indexable_mp4(&dot_webm));
+    }
+
+    #[test]
+    fn thumbnail_texture_cache_is_bounded_and_evicts_least_recently_used() {
+        let ctx = Context::default();
+        let make_texture = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([10, 10], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        // Each 10x10 RGBA texture is 400 bytes; a 800-byte budget holds exactly two.
+        let mut cache = ThumbnailTextureCache::new(800);
+        cache.begin_frame();
+        cache.insert("a".to_string(), make_texture("a"));
+        cache.insert("b".to_string(), make_texture("b"));
+        assert_eq!(cache.total_bytes(), 800);
+
+        // Touch `a` in a newer frame, then insert `c`: the least-recently-used `b` is evicted.
+        cache.begin_frame();
+        assert!(cache.get("a").is_some());
+        cache.insert("c".to_string(), make_texture("c"));
+        assert!(cache.contains_key("a"));
+        assert!(!cache.contains_key("b"));
+        assert!(cache.contains_key("c"));
+        assert_eq!(cache.total_bytes(), 800);
+
+        // Touch `c`, insert `d`: `a` is now least-recently-used and must be evicted.
+        cache.begin_frame();
+        assert!(cache.get("c").is_some());
+        cache.insert("d".to_string(), make_texture("d"));
+        assert!(!cache.contains_key("a"));
+        assert!(cache.contains_key("c"));
+        assert!(cache.contains_key("d"));
+        assert!(cache.total_bytes() <= 800);
+    }
+
+    #[test]
+    fn thumbnail_texture_cache_stays_bounded_without_a_rendered_frame() {
+        let ctx = Context::default();
+        let make_texture = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([10, 10], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        // A 400-byte budget holds one texture. Without advancing the access clock (e.g. the
+        // user left the Library tab while background thumbnail results were still arriving),
+        // inserting a second texture must still evict the older one.
+        let mut cache = ThumbnailTextureCache::new(400);
+        cache.insert("a".to_string(), make_texture("a"));
+        cache.insert("b".to_string(), make_texture("b"));
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.contains_key("b"));
+        assert!(cache.total_bytes() <= 400);
     }
 }

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -183,6 +183,10 @@ pub struct SettingsView {
     encoders_h264: Vec<EncoderDescriptor>,
     encoders_hevc: Vec<EncoderDescriptor>,
     encoders_av1: Vec<EncoderDescriptor>,
+    /// Whether Windows/audio/encoder probing has run. The GUI constructs this view with
+    /// [`Self::new_deferred`] so Media Foundation, WASAPI and DXGI driver modules are not loaded
+    /// until the user actually opens the Settings tab.
+    hardware_probed: bool,
 
     nestrip_client_secret: String,
     saved_nestrip_client_secret: String,
@@ -195,22 +199,23 @@ pub struct SettingsView {
 impl SettingsView {
     /// Initialize settings draft from the active [`AppConfig`], querying OS hardware/audio lists.
     pub fn new(active_config: &AppConfig) -> Self {
+        let mut view = Self::new_deferred(active_config);
+        view.refresh_hardware();
+        view
+    }
+
+    /// Initialize the settings draft without probing OS audio/encoder/display capabilities.
+    ///
+    /// The GUI uses this at startup and calls [`Self::ensure_hardware_probed`] the first time
+    /// the Settings tab is shown. Deferring avoids loading Media Foundation encoder MFTs,
+    /// WASAPI/cpal and DXGI driver modules at idle for users who never open Settings.
+    pub fn new_deferred(active_config: &AppConfig) -> Self {
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut draft = active_config.clone();
         #[cfg(target_os = "windows")]
         {
             draft.start_with_windows = is_start_with_windows_enabled();
         }
-        let (audio_devices, audio_enum_error) = match enumerate_audio_devices() {
-            Ok(list) => (list, None),
-            Err(err) => (AudioDeviceList::default(), Some(err.to_string())),
-        };
-
-        let encoders_h264 = available_encoders(VideoCodec::H264);
-        let encoders_hevc = available_encoders(VideoCodec::Hevc);
-        let encoders_av1 = available_encoders(VideoCodec::Av1);
-
-        let displays = enumerate_displays();
         let output_dir_text = draft.output_dir.to_string_lossy().into_owned();
         let voice_chat_processes_text =
             format_process_name_list(&draft.audio.voice_chat.process_names);
@@ -221,12 +226,13 @@ impl SettingsView {
             output_dir_text,
             voice_chat_processes_text,
             game_allowlist_text,
-            displays,
-            audio_devices,
-            audio_enum_error,
-            encoders_h264,
-            encoders_hevc,
-            encoders_av1,
+            displays: Vec::new(),
+            audio_devices: AudioDeviceList::default(),
+            audio_enum_error: None,
+            encoders_h264: Vec::new(),
+            encoders_hevc: Vec::new(),
+            encoders_av1: Vec::new(),
+            hardware_probed: false,
 
             nestrip_client_secret: String::new(),
             saved_nestrip_client_secret: String::new(),
@@ -234,6 +240,13 @@ impl SettingsView {
             saved_nestrip_api_key: String::new(),
             reveal_client_secret: false,
             reveal_api_key: false,
+        }
+    }
+
+    /// Probe OS hardware/audio capabilities once, on first use.
+    pub fn ensure_hardware_probed(&mut self) {
+        if !self.hardware_probed {
+            self.refresh_hardware();
         }
     }
 
@@ -297,6 +310,7 @@ impl SettingsView {
         self.encoders_h264 = available_encoders(VideoCodec::H264);
         self.encoders_hevc = available_encoders(VideoCodec::Hevc);
         self.encoders_av1 = available_encoders(VideoCodec::Av1);
+        self.hardware_probed = true;
     }
 
     fn current_codec_encoders(&self) -> &[EncoderDescriptor] {
@@ -317,6 +331,9 @@ impl SettingsView {
         config_path: &Path,
         nestrip_status: &NestripUiStatus,
     ) -> Vec<SettingsAction> {
+        // Settings is the only view that needs the OS audio/encoder/display inventory; probe it
+        // lazily on first render so idle startup avoids loading those driver modules.
+        self.ensure_hardware_probed();
         let mut actions = Vec::new();
 
         // Keep PathBuf & process lists synced from text fields before validation/dirty check.
@@ -2495,10 +2512,9 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                             "auto-compress · ~{} MB target",
                             format_mb_compact(cfg.auto_compress_options.target_size_mb)
                         ),
-                        AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
-                            cfg.video_bitrate_kbps()
-                        ),
+                        AutoCompressMode::Advanced => {
+                            format!("auto-compress · {} kbps", cfg.video_bitrate_kbps())
+                        }
                     };
                     render_mono_code_pill(ui, &label);
                 }
@@ -3039,6 +3055,18 @@ mod tests {
         assert!(truncated.ends_with("cliprs/config.toml"));
         assert_eq!(truncated.chars().count(), 20);
         assert_eq!(truncate_tail_chars("config.toml", 20), "config.toml");
+    }
+
+    #[test]
+    fn deferred_settings_view_probes_hardware_lazily() {
+        let cfg = AppConfig::default();
+        let mut view = SettingsView::new_deferred(&cfg);
+        assert!(!view.hardware_probed);
+        assert!(view.encoders_h264.is_empty());
+        assert!(view.displays.is_empty());
+
+        view.ensure_hardware_probed();
+        assert!(view.hardware_probed);
     }
 
     #[test]
