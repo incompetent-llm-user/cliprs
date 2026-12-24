@@ -3,6 +3,9 @@
 //! - **Windows (`#[cfg(target_os = "windows")]`)**: Zero-copy Direct3D 11 GPU Video Processor
 //!   (`BGRA8 -> NV12` + hardware scaling) feeding Media Foundation hardware `IMFTransform` MFTs
 //!   prioritized as **NVENC -> AMD AMF -> Intel QuickSync -> other HW MFT -> software MFT**.
+//!   Hardware MFTs are gated behind DXGI GPU vendor detection ([`windows::gpu`]):
+//!   NVENC is only offered when an NVIDIA adapter is present, AMF behind AMD, and
+//!   QuickSync behind Intel.
 //! - **macOS / Linux**: Real-time streaming [`ffmpeg_pipe::FfmpegPipeEncoder`] (Apple
 //!   VideoToolbox hardware acceleration on macOS, `libx264`/`libx265` ultrafast/zerolatency
 //!   fallback) plus zero-dependency [`fallback::PureRustH264Encoder`] Constrained Baseline
@@ -24,6 +27,8 @@ use std::fmt;
 use cliprs_common::ClipError;
 #[cfg(target_os = "windows")]
 pub use cliprs_common::D3D11DeviceHandle;
+#[cfg(target_os = "windows")]
+pub use windows::gpu::{GpuAdapterInfo, GpuPciVendor, GpuVendorPresence};
 pub use cliprs_common::{
     AudioEncoder, EncodedAudioPacket, EncodedVideoPacket, EncoderConfig, EncoderPreference,
     ResolutionPreset, Result, VideoCodec, VideoEncoder,

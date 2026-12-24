@@ -9,8 +9,9 @@ pub mod metadata;
 pub mod traits;
 
 pub use config::{
-    AppConfig, AudioConfig, AudioTrackSettings, BufferConfig, CaptureConfig, EncoderConfig,
-    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    AppConfig, AudioConfig, AudioTrackSettings, AutoCompressConfig, AutoCompressMode,
+    BufferConfig, CaptureConfig, EncoderConfig, HotkeyConfig, NestripAuthMode, NestripConfig,
+    NestripServer, OverlayConfig, OverlayPosition, StorageCapPolicy, StorageConfig,
     StorageEstimate, DEFAULT_NESTRIP_REDIRECT_PORT,
 };
 pub use error::{ClipError, Result};
@@ -312,16 +313,40 @@ start_minimized = false
         cfg.encoder.bitrate_kbps = 12_000;
         assert_eq!(cfg.detect_quality_preset(), None);
 
-        // auto_compress scales estimated clip size using 40% video bitrate.
+        // auto_compress (Basic mode, default 25 MB target) derives the video bitrate from the
+        // target file size and replay duration, minus active audio bitrate.
         cfg.apply_quality_preset(QualityPreset::High);
         let full = cfg.storage_estimate();
         cfg.auto_compress = true;
         let compressed = cfg.storage_estimate();
         assert!(compressed.clip_mb < full.clip_mb);
-        assert_eq!(
-            compressed.effective_video_kbps,
-            QualityPreset::High.bitrate_kbps() * 2 / 5
-        );
+        let expected_total_kbps =
+            (cfg.auto_compress_options.target_size_mb * 8000.0 / f64::from(cfg.buffer.duration_secs))
+                as u32;
+        let expected_video_kbps =
+            expected_total_kbps.saturating_sub(cfg.active_audio_bitrate_kbps());
+        assert_eq!(compressed.effective_video_kbps, expected_video_kbps);
+        assert!(compressed.clip_mb <= cfg.auto_compress_options.target_size_mb + 0.5);
+
+        // Basic mode never raises the bitrate above the configured encoder rate.
+        cfg.auto_compress_options.target_size_mb = 10_000.0;
+        assert_eq!(cfg.video_bitrate_kbps(), cfg.encoder.bitrate_kbps);
+
+        // Advanced mode uses the explicit bitrate override directly.
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        cfg.auto_compress_options.bitrate_kbps = 4_000;
+        assert_eq!(cfg.video_bitrate_kbps(), 4_000);
+
+        // Advanced overrides are applied to pipeline-bound config clones.
+        cfg.auto_compress_options.codec = VideoCodec::Hevc;
+        cfg.auto_compress_options.fps = 24;
+        cfg.auto_compress_options.resolution = ResolutionPreset::P720;
+        let mut pipeline_cfg = cfg.clone();
+        cfg.apply_auto_compress_to(&mut pipeline_cfg);
+        assert_eq!(pipeline_cfg.encoder.bitrate_kbps, 4_000);
+        assert_eq!(pipeline_cfg.encoder.codec, VideoCodec::Hevc);
+        assert_eq!(pipeline_cfg.capture.fps, 24);
+        assert_eq!(pipeline_cfg.capture.resolution, ResolutionPreset::P720);
     }
 }
 

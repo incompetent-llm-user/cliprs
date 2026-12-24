@@ -718,6 +718,94 @@ pub fn text_field(
     text_resp
 }
 
+/// Shared implementation for [`number_field`] and [`number_field_f64`].
+///
+/// Keeps the in-progress text buffer in egui temporary memory keyed by `id_salt` so typing is
+/// not disrupted by external value changes (e.g. a paired slider). While the field is focused the
+/// raw text is preserved; every successful parse is clamped into `min..=max` and written back to
+/// `value`. When focus is lost the text re-syncs from the clamped `value`, discarding invalid or
+/// out-of-range input.
+fn numeric_field_impl<T>(
+    ui: &mut Ui,
+    id_salt: impl AsIdSalt,
+    value: &mut T,
+    min: T,
+    max: T,
+    width: f32,
+) -> Response
+where
+    T: std::str::FromStr + std::fmt::Display + Copy + PartialOrd,
+{
+    let id = ui.make_persistent_id(id_salt);
+    let focused_id = id.with("focused");
+    let was_focused = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<bool>(focused_id))
+        .unwrap_or(false);
+
+    let mut text = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.to_string());
+    if !was_focused {
+        // Not editing: always mirror the authoritative value (covers slider/preset changes).
+        text = value.to_string();
+    }
+
+    let resp = text_field(ui, &mut text, "", width, true);
+    let focused = resp.has_focus();
+
+    let clamp = |v: T| {
+        if v < min {
+            min
+        } else if v > max {
+            max
+        } else {
+            v
+        }
+    };
+    if let Ok(parsed) = text.trim().parse::<T>() {
+        *value = clamp(parsed);
+    }
+    if was_focused && !focused {
+        // Commit on blur: drop invalid text and reflect the clamped value.
+        text = value.to_string();
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id, text);
+        d.insert_temp(focused_id, focused);
+    });
+    resp
+}
+
+/// Compact numeric input for `u32` values, styled identically to [`text_field`] (mono font).
+///
+/// Typed values are parsed on every change and clamped into `range`; invalid text is discarded
+/// when the field loses focus. Pair with [`sleek_slider`] for combined coarse + precise entry.
+pub fn number_field(
+    ui: &mut Ui,
+    id_salt: impl AsIdSalt,
+    value: &mut u32,
+    range: RangeInclusive<u32>,
+    width: f32,
+) -> Response {
+    numeric_field_impl(ui, id_salt, value, *range.start(), *range.end(), width)
+}
+
+/// Compact numeric input for `f64` values (e.g. target file sizes), styled like [`text_field`].
+///
+/// Behaves identically to [`number_field`] but parses floating-point text.
+pub fn number_field_f64(
+    ui: &mut Ui,
+    id_salt: impl AsIdSalt,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    width: f32,
+) -> Response {
+    numeric_field_impl(ui, id_salt, value, *range.start(), *range.end(), width)
+}
+
 /// Masked secret/password input field (`#121419`) styled identically to [`text_field`],
 /// with an inline `Icon::Eye` / `Icon::EyeOff` reveal toggle button.
 pub fn password_field(
@@ -2078,5 +2166,100 @@ mod tests {
         assert!(!changed, "Escape in manual edit must not commit");
         assert_eq!(shortcut, "Super+Alt+K");
         assert!(!is_recording_hotkey(&ctx));
+    }
+
+    #[test]
+    fn number_field_commits_clamped_typed_values_and_resyncs_on_blur() {
+        use crate::ui::theme::apply_cliprs_theme;
+
+        let ctx = Context::default();
+        apply_cliprs_theme(&ctx);
+
+        let mut value = 30u32;
+        let run_frame = |ctx: &Context, value: &mut u32, events: Vec<Event>| -> Rect {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0))),
+                events,
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = number_field(ui, "test_number_field", value, 5..=300, 72.0);
+                    rect = resp.rect;
+                });
+            });
+            output.textures_delta.clear();
+            rect
+        };
+
+        // Initial render mirrors the authoritative value without changing it.
+        let rect = run_frame(&ctx, &mut value, Vec::new());
+        assert!(rect.is_positive());
+        assert_eq!(value, 30);
+
+        // Click to focus, select all, and type a new in-range value.
+        let center = rect.center();
+        let click = |ctx: &Context, value: &mut u32, pressed: bool| {
+            run_frame(
+                ctx,
+                value,
+                vec![
+                    Event::PointerMoved(center),
+                    Event::PointerButton {
+                        pos: center,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+        click(&ctx, &mut value, true);
+        click(&ctx, &mut value, false);
+
+        // Clear the field deterministically: move cursor to end, then Backspace per char.
+        let clear_field = |ctx: &Context, value: &mut u32, chars: usize| {
+            let key_event = |key: Key| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = run_frame(ctx, value, vec![key_event(Key::End)]);
+            for _ in 0..chars {
+                let _ = run_frame(ctx, value, vec![key_event(Key::Backspace)]);
+            }
+        };
+        clear_field(&ctx, &mut value, 2); // clears "30"
+        let _ = run_frame(&ctx, &mut value, vec![Event::Text("45".to_string())]);
+        assert_eq!(value, 45, "typing a valid value must commit it");
+
+        // Out-of-range input is clamped into the valid range.
+        clear_field(&ctx, &mut value, 2); // clears "45"
+        let _ = run_frame(&ctx, &mut value, vec![Event::Text("999".to_string())]);
+        assert_eq!(value, 300, "values above the max must clamp");
+
+        // Blur by clicking far away: text re-syncs from the clamped value.
+        let _ = run_frame(
+            &ctx,
+            &mut value,
+            vec![
+                Event::PointerMoved(Pos2::new(350.0, 100.0)),
+                Event::PointerButton {
+                    pos: Pos2::new(350.0, 100.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(value, 300);
+
+        // External value changes (e.g. a paired slider) are reflected when not focused.
+        value = 120;
+        let _ = run_frame(&ctx, &mut value, Vec::new());
+        assert_eq!(value, 120);
     }
 }

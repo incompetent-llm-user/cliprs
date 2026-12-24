@@ -39,6 +39,14 @@ pub enum ClipError {
     #[error("channel closed: {0}")]
     ChannelClosed(String),
 
+    #[error("storage cap reached: {usage_bytes} of {cap_bytes} bytes used by saved clips")]
+    StorageCapReached {
+        /// Combined size of clips currently in the output directory.
+        usage_bytes: u64,
+        /// Configured storage cap in bytes.
+        cap_bytes: u64,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

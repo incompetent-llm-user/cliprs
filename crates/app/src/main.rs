@@ -53,7 +53,7 @@ fn main() -> ExitCode {
         if is_gui_launch {
             let log_path = log_file_path();
             show_fatal_error_dialog(
-                "cliprs failed to start",
+                "cliprs error",
                 &format!("{err}\n\nDiagnostic log:\n{}", log_path.display()),
             );
         } else {

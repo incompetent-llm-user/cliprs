@@ -7,6 +7,7 @@ pub mod bitstream;
 pub mod exporter;
 pub mod mp4_muxer;
 pub mod ring;
+pub mod storage;
 pub mod webm_muxer;
 
 pub use cliprs_common::{
@@ -15,7 +16,8 @@ pub use cliprs_common::{
 };
 
 pub use exporter::{
-    build_clip_metadata, ClipExporter, ExportJob, ExportReport, DEFAULT_EXPORT_QUEUE_CAPACITY,
+    build_clip_metadata, ClipExporter, ExportJob, ExportReport, DEFAULT_EXPORT_MAX_INFLIGHT_BYTES,
+    DEFAULT_EXPORT_QUEUE_CAPACITY,
 };
 pub use mp4_muxer::{
     audio_handler_name, write_mp4_to_file, write_mp4_to_writer, MuxStats, MOVIE_TIMESCALE,
@@ -24,6 +26,10 @@ pub use mp4_muxer::{
 pub use ring::{
     AudioTrackSnapshot, BufferStats, ClipSnapshot, GopBucket, PushOutcome, ReplayRingBuffer,
     TimestampPolicy,
+};
+pub use storage::{
+    clip_paths_oldest_first, is_counted_clip_file, measure_library_bytes, StorageEnforcement,
+    StorageManager,
 };
 pub use webm_muxer::write_webm_to_file;
 

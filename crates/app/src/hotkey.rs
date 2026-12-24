@@ -1318,7 +1318,7 @@ mod tests {
         };
         mgr.apply_config(&initial).expect("apply initial");
 
-        // Swap SaveClip and ToggleRecording (simulating clicking "Use Ctrl+Shift+S default").
+        // Swap SaveClip and ToggleRecording (simulating clicking the "Reset" defaults button).
         let swapped = HotkeyConfig {
             save_clip: "Ctrl+Shift+S".to_string(),
             toggle_recording: "Alt+F10".to_string(),

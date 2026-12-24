@@ -11,8 +11,8 @@ use crate::ui::components::buttons::{destructive_button, primary_button, seconda
 use crate::ui::components::controls::text_field;
 use crate::ui::components::icons::{paint_icon, Icon};
 use crate::ui::theme::{
-    font_medium, font_regular, font_semibold, ACCENT, ACCENT_BORDER, ACCENT_SOFT, BG_CARD,
-    BG_SURFACE, BORDER_DIVIDER, BORDER_HOVER, BORDER_SUBTLE, CORNER_CARD, CORNER_CONTROL,
+    font_medium, font_regular, font_semibold, format_bytes, ACCENT, ACCENT_BORDER, ACCENT_SOFT,
+    BG_CARD, BG_SURFACE, BORDER_DIVIDER, BORDER_HOVER, BORDER_SUBTLE, CORNER_CARD, CORNER_CONTROL,
     CORNER_SM, DESTRUCTIVE, DESTRUCTIVE_BORDER, DESTRUCTIVE_SOFT, IMAGE_OUTLINE, MODAL_BACKDROP,
     SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -309,6 +309,135 @@ pub fn confirm_delete_modal(ctx: &Context, filename: &str) -> Option<bool> {
                         }
                         if secondary_button(ui, None, "Cancel").clicked() {
                             decision = Some(false);
+                        }
+                    });
+                });
+        });
+
+    decision
+}
+
+/// User choice at the ask-on-cap storage prompt ([`storage_cap_modal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageCapChoice {
+    /// Delete the oldest clips until the new clip fits, then retry the save.
+    DiscardOldest,
+    /// Temporarily override the limit for this session, then retry the save.
+    OverrideSession,
+    /// Cancel the save.
+    Cancel,
+}
+
+/// Centered dimmed-backdrop modal shown when a clip save would exceed the configured
+/// storage cap and `storage.on_cap = "ask"`.
+///
+/// Returns:
+/// - `Some(StorageCapChoice::DiscardOldest)` / `Some(StorageCapChoice::OverrideSession)` when
+///   the user picks a resolution
+/// - `Some(StorageCapChoice::Cancel)` on **Cancel**, `Escape`, or backdrop click
+/// - `None` while the dialog stays open
+pub fn storage_cap_modal(
+    ctx: &Context,
+    usage_bytes: u64,
+    cap_bytes: u64,
+) -> Option<StorageCapChoice> {
+    let mut decision: Option<StorageCapChoice> = None;
+    let screen = ctx.content_rect();
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return Some(StorageCapChoice::Cancel);
+    }
+
+    // Dimmed full-screen scrim capturing clicks behind the modal.
+    let backdrop_resp = Area::new(Id::unique("cliprs_storage_cap_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, MODAL_BACKDROP);
+            resp
+        })
+        .inner;
+
+    if backdrop_resp.clicked() {
+        decision = Some(StorageCapChoice::Cancel);
+    }
+
+    // Centered modal card rendered on top of the scrim.
+    Area::new(Id::unique("cliprs_storage_cap_dialog"))
+        .order(Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_HOVER))
+                .corner_radius(CORNER_CARD)
+                .inner_margin(Margin::same(SPACE_5 as i8))
+                .shadow(Shadow::NONE)
+                .show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(SPACE_2, 0.0);
+
+                    // Icon badge + Title
+                    ui.horizontal(|ui| {
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                        ui.painter().rect(
+                            badge_rect,
+                            CORNER_CONTROL,
+                            ACCENT_SOFT,
+                            Stroke::new(1.0, ACCENT_BORDER),
+                            StrokeKind::Inside,
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(badge_rect.center(), Vec2::splat(16.0)),
+                            Icon::HardDrive,
+                            ACCENT,
+                            1.65,
+                        );
+                        ui.add_space(SPACE_1);
+                        ui.label(
+                            RichText::new("Storage limit reached")
+                                .font(font_semibold(15.5))
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+
+                    ui.add_space(SPACE_3);
+
+                    ui.label(
+                        RichText::new(format!(
+                            "Saved clips use {} of {}.",
+                            format_bytes(usage_bytes),
+                            format_bytes(cap_bytes)
+                        ))
+                        .font(font_medium(13.0))
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(SPACE_1);
+                    ui.label(
+                        RichText::new(
+                            "Free up space by discarding the oldest clips, temporarily override \
+                             the limit for this session, or cancel this save.",
+                        )
+                        .font(font_regular(12.5))
+                        .color(TEXT_SECONDARY),
+                    );
+
+                    ui.add_space(SPACE_5);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        if destructive_button(ui, Some(Icon::Trash), "Discard oldest").clicked() {
+                            decision = Some(StorageCapChoice::DiscardOldest);
+                        }
+                        if secondary_button(ui, None, "Override limit").clicked() {
+                            decision = Some(StorageCapChoice::OverrideSession);
+                        }
+                        if secondary_button(ui, None, "Cancel").clicked() {
+                            decision = Some(StorageCapChoice::Cancel);
                         }
                     });
                 });

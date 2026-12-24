@@ -5,9 +5,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cliprs_capture::{detect_active_game, is_game_process_alive, CapturedWindowInfo};
+use cliprs_capture::{detect_active_game, foreground_window_id, is_game_process_alive, CapturedWindowInfo};
 use cliprs_common::{ClipError, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
@@ -18,6 +18,11 @@ pub const DEFAULT_AUTODETECT_INTERVAL: Duration = Duration::from_millis(250);
 /// Default consecutive misses required before emitting [`AutoDetectEvent::GameStopped`]
 /// (750 ms at the 250 ms polling cadence) so transient focus flickers do not wipe the buffer.
 pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 3;
+
+/// Maximum time between full foreground-window inspections even when the cheap foreground
+/// identity check reports no change, bounding detection latency for in-place changes
+/// (window title updates, a focused window going fullscreen, a focused game exiting).
+const FULL_INSPECT_HEARTBEAT: Duration = Duration::from_secs(2);
 
 /// State transition emitted by [`GameAutoDetector`] when the active game changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,20 +216,44 @@ fn run_autodetect_loop(
 ) {
     let mut state = GameDetectorState::new(stop_hysteresis_polls);
     let sleep_slice = Duration::from_millis(50);
+    let mut last_foreground: Option<isize> = None;
+    let mut last_full_inspect: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let detected = detect_active_game(&allowlist);
-        let active_alive = match (state.active_game(), &detected) {
-            (Some(active), None) => is_game_process_alive(active.pid, active.hwnd),
-            _ => false,
-        };
-        if let Some(event) = state.update_with_liveness(detected, active_alive) {
-            *current.lock() = state.active_game().cloned();
-            if tx.send(event).is_err() {
-                break;
+        // Cheap foreground identity check (single GetForegroundWindow on Windows) lets us
+        // skip the expensive full inspection — process handle opens, image-path queries,
+        // DWM attributes, cross-process window text — while the outcome cannot change:
+        //   * steady idle: no tracked game and an unchanged foreground window, or
+        //   * steady focused game: the tracked game still owns the foreground window.
+        // Alt-tabbed games (foreground != tracked game) keep the full per-interval cadence
+        // so liveness hysteresis still detects exited games within the original ~750 ms.
+        // Platforms without a cheap foreground query (forever `None`) always inspect fully.
+        let foreground = foreground_window_id();
+        let foreground_changed = foreground != last_foreground;
+        let heartbeat_due =
+            last_full_inspect.is_none_or(|t| t.elapsed() >= FULL_INSPECT_HEARTBEAT);
+        let steady_idle = state.active_game().is_none() && !foreground_changed && foreground.is_some();
+        let steady_focused_game = state
+            .active_game()
+            .is_some_and(|game| Some(game.hwnd) == foreground)
+            && !foreground_changed;
+
+        if heartbeat_due || (!steady_idle && !steady_focused_game) {
+            let detected = detect_active_game(&allowlist);
+            let active_alive = match (state.active_game(), &detected) {
+                (Some(active), None) => is_game_process_alive(active.pid, active.hwnd),
+                _ => false,
+            };
+            if let Some(event) = state.update_with_liveness(detected, active_alive) {
+                *current.lock() = state.active_game().cloned();
+                if tx.send(event).is_err() {
+                    break;
+                }
+            } else {
+                *current.lock() = state.active_game().cloned();
             }
-        } else {
-            *current.lock() = state.active_game().cloned();
+            last_foreground = foreground;
+            last_full_inspect = Some(Instant::now());
         }
 
         let mut slept = Duration::ZERO;

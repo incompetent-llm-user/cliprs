@@ -107,7 +107,14 @@ windows = { version = "0.101.0", features = [
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# `unwind` (not `abort`) so that a panic inside the eframe/egui-wgpu event loop
+# unwinds through winit, running `CliprsApp::drop`/`cleanup()` (recording pipeline,
+# tray, hotkeys are torn down cleanly) and letting `run_gui`'s `catch_unwind`
+# convert the egui-wgpu 0.38.1 device-loss panic (upstream emilk/egui#8450) into a
+# controlled exit with a user-facing dialog instead of an instant abort.
+# Tradeoff: slightly larger binary and marginally slower code than `panic = "abort"`.
+# See ARCHITECTURE.md "GPU device loss mitigation".
+panic = "unwind"
 
 # Profile used by cargo-dist (`cargo build --profile=dist`)
 [profile.dist]

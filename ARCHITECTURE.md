@@ -147,3 +147,105 @@ All versions verified against crates.io for Rust 1.100.0 (workspace MSRV 1.95) a
 | `chrono` | `0.4.46` | UTC clip timestamps and filenames | All |
 | `rfd` | `0.18.0` | Native OS file/folder picker dialogs | All |
 | `tempfile` | `3.27.0` | Temporary directories for unit/integration tests | Dev |
+
+## GPU Device Loss Mitigation (egui-wgpu crash-on-idle)
+
+### Symptom & root cause
+
+The GUI occasionally crashed while idle (typically minimized to tray while
+recording). `cliprs-crash.log` showed a panic in `egui-wgpu 0.38.1`
+`Renderer::update_buffers` (`renderer.rs:1095`): *"Failed to create staging
+buffer for index data"*, preceded ~119 ms earlier in `cliprs.log` by
+`WARN egui_wgpu: Dropped frame with error: Validation`.
+
+Root cause chain (verified against the vendored wgpu 30.0.2 / egui-wgpu 0.38.1
+sources):
+
+1. The wgpu GPU device is lost (driver reset/TDR, driver crash, or OOM — the
+   D3D11 capture/encode pipeline shares the same physical GPU as the GUI).
+2. `wgpu-core` marks the device invalid (`Device::lose()`); every subsequent
+   staging-buffer allocation fails `check_is_valid()`.
+3. `wgpu::Queue::write_buffer_with()` returns `None`.
+4. egui-wgpu 0.38.1 **panics** on `None` instead of recovering.
+
+This is upstream issue [emilk/egui#8450](https://github.com/emilk/egui/issues/8450),
+fixed by [PR #8452](https://github.com/emilk/egui/pull/8452) ("Recover rendering
+instead of panicking after wgpu failures"). The fix is merged on `main` but **not
+yet contained in any released egui version** (0.38.1 is the latest release), so
+upgrading was evaluated and rejected as not currently viable. When egui 0.39+
+ships with the fix, upgrade `eframe`/`egui`/`egui_extras` together and the
+workarounds below can be relaxed (keep the diagnostics — they are useful regardless).
+
+### Mitigation strategy (layered)
+
+Implemented in `crates/app/src/gpu_diagnostics.rs`, `crates/app/src/ui/mod.rs`,
+`crates/app/src/logging.rs`, and the workspace `Cargo.toml`:
+
+1. **GPU diagnostics & early warning** (`gpu_diagnostics::install`, called from
+   `CliprsApp::new` via `eframe::CreationContext::wgpu_render_state`):
+   - Installs a wgpu **uncaptured error handler** (`Device::on_uncaptured_error`)
+     logging validation / OOM / internal errors with their full source chain to
+     `cliprs.log` (previously only the opaque "Dropped frame" line existed).
+     Note this also changes default behavior: wgpu's built-in default handler
+     *panics* on uncaptured errors ("Handling wgpu errors as fatal by default"),
+     so any uncaptured wgpu error — not just device loss — used to be a potential
+     process kill; it is now logged and the frame is dropped, matching the
+     recovery philosophy of upstream PR #8452.
+   - Installs a **device-lost callback** (`Device::set_device_lost_callback`)
+     logging the loss reason + driver message. `DeviceLostReason::Destroyed`
+     (fires during *normal* teardown when the device is dropped) is logged at
+     info level and does **not** trigger the mitigation; only `Unknown`
+     (genuine loss) does.
+   - Records all events in process-global state for the panic hook and dialogs.
+2. **Clean shutdown on device loss** (`CliprsApp::handle_gpu_device_loss`, run
+   from `eframe::App::logic`): when the device-lost flag is set, the app sets
+   `force_quit` (so the `close_to_tray` interception cannot cancel it) and sends
+   `ViewportCommand::Close`. `logic()` runs every frame *before* painting — and
+   while the window is hidden/occluded eframe runs a logic-only pass with **no
+   paint at all**, which is the common idle-to-tray scenario: the clean close
+   wins the race and no panic ever occurs. When the window is visible, the
+   current frame still paints after `logic()` returns; if the device is already
+   dead, that paint panics — handled by layer 3.
+3. **`catch_unwind` around the event loop** (`run_gui`): a panic inside
+   eframe/egui-wgpu unwinds through winit (winit catches per-event panics and
+   re-throws them via `resume_unwind` at the message-loop top), running
+   `CliprsApp::drop` → `cleanup()` so the recording pipeline, tray, and hotkeys
+   are torn down cleanly, then is caught in `run_gui`. GPU-loss panics produce a
+   native dialog explaining the cause and that cliprs must be relaunched; other
+   panics become a normal `Err` (native error dialog, exit code 1).
+   - **Requires `panic = "unwind"`**: the release profile was changed from
+     `panic = "abort"` to `panic = "unwind"` (the `dist` profile inherits it).
+     With `abort`, `catch_unwind` is a no-op and the process dies instantly with
+     no cleanup. Tradeoff: slightly larger binary and marginally slower code;
+     accepted because clean teardown on *any* panic protects in-progress
+     recordings, not just this one bug.
+4. **Panic hook enrichment** (`logging::install_panic_hook`): before writing
+   `cliprs-crash.log`, the hook snapshots the GPU diagnostic state and appends a
+   "GPU diagnostics" section (device info, device-lost flag + detail, uncaptured
+   error count, last error, and — when the panic matches the egui-wgpu
+   staging-buffer signature — an assessment naming upstream issue #8450/#8452
+   plus troubleshooting hints). A one-line `PANIC ...` correlation entry is also
+   appended directly to `cliprs.log` via a separate file handle (deliberately not
+   through the tracing subscriber's shared lock, to avoid deadlock risk inside a
+   panic context).
+5. **GPU memory-pressure hardening** (`run_gui`): `wgpu_options.surface.
+   desired_maximum_frame_latency = Some(1)` caps the presentation engine at one
+   queued frame instead of wgpu's default of two, modestly reducing the
+   swapchain memory the GUI holds on the shared GPU. Note the GUI's footprint is
+   small; the dominant GPU-memory consumer is the D3D11 capture/encode pipeline
+   (`cliprs-capture`/`cliprs-encoder`), so driver resets remain possible and
+   layers 1–4 are the primary defense.
+
+### What was deliberately not done
+
+- **Upgrading egui/eframe**: no released version contains the upstream fix
+  (evaluated; see above).
+- **In-process GPU recovery**: impossible without patching egui-wgpu — once the
+  device is lost, all buffers/textures/surfaces are invalid and neither eframe
+  nor egui-wgpu 0.38.1 has a device-recreation path. Clean exit + relaunch is
+  the only correct response.
+- **Auto-relaunch on device loss**: considered and rejected for now (restart-loop
+  risk if the driver is repeatedly crashing); the native dialog tells the user to
+  relaunch.
+- **Catching the panic and continuing with a zombie GUI**: rejected — the device
+  is permanently dead, so every subsequent frame would panic again.

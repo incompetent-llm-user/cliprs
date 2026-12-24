@@ -11,10 +11,10 @@ use std::ptr;
 
 use bytes::Bytes;
 use cliprs_common::{
-    CapturedFrame, ClipError, D3D11DeviceHandle, EncodedVideoPacket, EncoderConfig, FramePayload,
-    ResolutionPreset, Result, VideoCodec, VideoEncoder,
+    CapturedFrame, ClipError, D3D11DeviceHandle, EncodedVideoPacket, EncoderConfig,
+    EncoderPreference, FramePayload, ResolutionPreset, Result, VideoCodec, VideoEncoder,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{E_NOTIMPL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_High,
     eAVEncH264VProfile_Main, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
@@ -54,6 +54,7 @@ use crate::fallback::{bgra_to_nv12, scale_bgra_nearest};
 use crate::nal::{contains_keyframe, normalize_to_4byte_annex_b, ParameterSetCache};
 
 use super::enumerate::{select_and_activate_mft, HardwareEncoderInfo};
+use super::gpu;
 use super::video_processor::GpuVideoProcessor;
 use super::{
     codec_to_mf_subtype, hns_to_us, pack_u64, us_to_hns, variant_bool, variant_u32, MfSessionGuard,
@@ -310,6 +311,7 @@ pub struct MfVideoEncoder {
     last_keyframe_request_pts_us: Option<i64>,
     last_emitted_pts_us: Option<i64>,
     pending_pts: VecDeque<i64>,
+    fallback_notice: Option<String>,
 }
 
 // SAFETY: `MfVideoEncoder` holds exclusive ownership of its Media Foundation MFT,
@@ -327,7 +329,7 @@ impl MfVideoEncoder {
         Self {
             name: format!("mf-{}-uninitialized", config.codec.as_str()),
             codec: config.codec,
-            is_hardware: config.preference != cliprs_common::EncoderPreference::Software,
+            is_hardware: config.preference != EncoderPreference::Software,
             config: config.clone(),
             resolution_preset: ResolutionPreset::Source,
             shared_d3d11_device: d3d11_device,
@@ -342,6 +344,7 @@ impl MfVideoEncoder {
             last_keyframe_request_pts_us: None,
             last_emitted_pts_us: None,
             pending_pts: VecDeque::with_capacity(32),
+            fallback_notice: None,
         }
     }
 
@@ -356,13 +359,11 @@ impl MfVideoEncoder {
         self.runtime.as_ref().map(|rt| &rt.info)
     }
 
-    fn vendor_pci_id(vendor: crate::EncoderVendor) -> Option<u32> {
-        match vendor {
-            crate::EncoderVendor::Nvenc => Some(0x10DE),
-            crate::EncoderVendor::Amf => Some(0x1002),
-            crate::EncoderVendor::QuickSync => Some(0x8086),
-            _ => None,
-        }
+    /// User-facing notice when `init()` fell back to a lower encoder tier than the
+    /// configuration requested (e.g. software encoding because no hardware encoder
+    /// supports the selected codec). `None` when the requested tier was honored.
+    pub fn fallback_notice(&self) -> Option<&str> {
+        self.fallback_notice.as_deref()
     }
 
     fn device_vendor_id(device: &ID3D11Device) -> Option<u32> {
@@ -373,20 +374,8 @@ impl MfVideoEncoder {
     }
 
     fn create_owned_d3d11_device_for_vendor(vendor: crate::EncoderVendor) -> Result<ID3D11Device> {
-        let target_pci = Self::vendor_pci_id(vendor);
-        let matched_adapter = target_pci.and_then(|pci| {
-            let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-            let mut idx = 0u32;
-            while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
-                idx += 1;
-                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-                    if desc.VendorId == pci {
-                        return Some(adapter);
-                    }
-                }
-            }
-            None
-        });
+        let matched_adapter =
+            gpu::pci_vendor_id(vendor).and_then(gpu::find_adapter_by_vendor);
 
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
@@ -971,6 +960,22 @@ impl VideoEncoder for MfVideoEncoder {
             select_and_activate_mft(config.codec, config.preference)?;
         let activate_guard = ActivateShutdownGuard::new(activate_raw);
 
+        // Warn loudly when a hardware-preferring configuration lands on a software MFT:
+        // the user asked for hardware (or Auto) but no usable hardware encoder exists
+        // for this codec on the present GPUs.
+        self.fallback_notice = None;
+        if !info.is_hardware && config.preference != EncoderPreference::Software {
+            let notice = build_software_fallback_notice(config.codec, &info.friendly_name);
+            warn!(
+                encoder = %info.friendly_name,
+                codec = %config.codec,
+                preference = %config.preference,
+                notice = %notice,
+                "hardware encoder unavailable; falling back to software encoding"
+            );
+            self.fallback_notice = Some(notice);
+        }
+
         // Unlock async hardware MFT if required by Media Foundation.
         let mut is_async = false;
         let mut event_gen: Option<IMFMediaEventGenerator> = None;
@@ -988,7 +993,7 @@ impl VideoEncoder for MfVideoEncoder {
         // Acquire or create D3D11 device matching the MFT's GPU vendor when possible.
         // On hybrid-GPU systems (e.g. NVIDIA RTX 3070 capture + Intel QuickSync AV1 MFT),
         // binding the wrong GPU's D3D11 device causes `MF_E_UNSUPPORTED_D3D_TYPE` (0xC00D6D76).
-        let mft_vendor_pci = Self::vendor_pci_id(info.vendor);
+        let mft_vendor_pci = gpu::pci_vendor_id(info.vendor);
         let shared_matches_vendor = self.shared_d3d11_device.as_ref().is_some_and(|handle| {
             let dev_pci = Self::device_vendor_id(handle.device());
             match (mft_vendor_pci, dev_pci) {
@@ -1309,6 +1314,28 @@ impl VideoEncoder for MfVideoEncoder {
 
     fn codec_config(&self) -> Option<Bytes> {
         self.param_cache.codec_config()
+    }
+
+    fn fallback_notice(&self) -> Option<&str> {
+        self.fallback_notice.as_deref()
+    }
+}
+
+/// Build the user-facing warning shown when a hardware-preferring encoder configuration
+/// falls back to a software MFT because no hardware encoder supports the codec.
+fn build_software_fallback_notice(codec: VideoCodec, encoder_name: &str) -> String {
+    let base = format!(
+        "No hardware {} encoder is available on this system; using software encoder \
+         \"{encoder_name}\" (CPU-heavy, higher power draw, may drop frames).",
+        codec.display_label()
+    );
+    if codec == VideoCodec::Av1 {
+        format!(
+            "{base} Hardware AV1 encoding requires an NVIDIA RTX 40-series or newer, \
+             AMD RX 7000-series or newer, or Intel Arc GPU with current drivers."
+        )
+    } else {
+        base
     }
 }
 

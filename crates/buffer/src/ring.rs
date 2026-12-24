@@ -13,6 +13,26 @@ use cliprs_common::{
 };
 use parking_lot::RwLock;
 
+/// Per-packet struct overhead counted against the memory cap on top of payload bytes.
+///
+/// The cap is meant to bound actual RAM, not just payload: every retained packet also owns
+/// its `EncodedVideoPacket`/`EncodedAudioPacket` struct inside a `Vec`/`VecDeque`. Counting
+/// `size_of` per packet keeps the enforced total honest without walking allocations.
+/// Remaining uncounted slack (Vec capacity doubling, allocator bookkeeping, and `Bytes`
+/// refcount headers shared with snapshots) is small relative to payload and documented here.
+const VIDEO_PACKET_OVERHEAD_BYTES: usize = std::mem::size_of::<EncodedVideoPacket>();
+const AUDIO_PACKET_OVERHEAD_BYTES: usize = std::mem::size_of::<EncodedAudioPacket>();
+
+/// Total memory footprint of a retained video packet: payload plus struct overhead.
+fn video_packet_footprint(packet: &EncodedVideoPacket) -> usize {
+    packet.byte_len().saturating_add(VIDEO_PACKET_OVERHEAD_BYTES)
+}
+
+/// Total memory footprint of a retained audio packet: payload plus struct overhead.
+fn audio_packet_footprint(packet: &EncodedAudioPacket) -> usize {
+    packet.byte_len().saturating_add(AUDIO_PACKET_OVERHEAD_BYTES)
+}
+
 /// Policy applied when an incoming packet violates timestamp monotonicity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimestampPolicy {
@@ -50,7 +70,8 @@ pub struct GopBucket {
     pub max_pts_us: i64,
     /// End timestamp of this GOP (`max(pts_us + duration_us)` across packets).
     pub end_pts_us: i64,
-    /// Total encoded payload footprint across all packets in this GOP.
+    /// Total memory footprint (payload + per-packet struct overhead) of this GOP's packets,
+    /// as counted against the ring buffer's memory cap.
     pub total_bytes: usize,
     /// Encoded video packets in decode order; `packets[0].is_keyframe` is always `true`.
     pub packets: Vec<EncodedVideoPacket>,
@@ -61,7 +82,7 @@ impl GopBucket {
         let start_pts_us = keyframe.pts_us;
         let start_dts_us = keyframe.dts_us;
         let end_pts_us = packet_end_pts_us(keyframe.pts_us, keyframe.duration_us);
-        let total_bytes = keyframe.byte_len();
+        let total_bytes = video_packet_footprint(&keyframe);
         Self {
             start_pts_us,
             start_dts_us,
@@ -80,7 +101,7 @@ impl GopBucket {
         if end_pts > self.end_pts_us {
             self.end_pts_us = end_pts;
         }
-        self.total_bytes = self.total_bytes.saturating_add(packet.byte_len());
+        self.total_bytes = self.total_bytes.saturating_add(video_packet_footprint(&packet));
         self.packets.push(packet);
     }
 }
@@ -192,6 +213,8 @@ pub struct BufferStats {
     pub video_packets: usize,
     pub audio_packets: usize,
     pub gop_count: usize,
+    /// Total accounted memory footprint (payload + per-packet struct overhead) currently
+    /// retained; this is the quantity the configured memory cap strictly bounds.
     pub retained_bytes: usize,
     pub buffered_duration_us: u64,
     pub evicted_gops: u64,
@@ -269,7 +292,8 @@ impl RingState {
                 .is_some_and(|front| front.pts_us < cutoff_pts_us)
             {
                 if let Some(removed) = track.packets.pop_front() {
-                    self.audio_bytes = self.audio_bytes.saturating_sub(removed.byte_len());
+                    self.audio_bytes =
+                        self.audio_bytes.saturating_sub(audio_packet_footprint(&removed));
                     self.audio_packets = self.audio_packets.saturating_sub(1);
                     self.evicted_audio_packets = self.evicted_audio_packets.saturating_add(1);
                 }
@@ -291,7 +315,8 @@ impl RingState {
         };
         if let Some(track) = self.audio_tracks.get_mut(&track_id) {
             if let Some(removed) = track.packets.pop_front() {
-                self.audio_bytes = self.audio_bytes.saturating_sub(removed.byte_len());
+                self.audio_bytes =
+                    self.audio_bytes.saturating_sub(audio_packet_footprint(&removed));
                 self.audio_packets = self.audio_packets.saturating_sub(1);
                 self.evicted_audio_packets = self.evicted_audio_packets.saturating_add(1);
                 return true;
@@ -329,16 +354,32 @@ impl RingState {
         }
     }
 
+    /// Strictly enforce the memory cap so `retained_bytes() <= max_memory_bytes` holds
+    /// whenever this returns (unless a single packet's footprint alone exceeds the cap).
+    ///
+    /// Eviction priority: (1) oldest complete GOPs while more than one GOP remains,
+    /// (2) oldest audio packets (fine-grained) so a single active GOP is not destroyed by
+    /// audio pressure, (3) the last remaining GOP when it alone still exceeds the cap.
+    /// Step 3 closes the previous escape hatch where a single GOP could grow without bound
+    /// (up to a full keyframe interval of bitrate, or indefinitely if IDRs stop arriving);
+    /// the buffer then refills cleanly from the next IDR keyframe.
     fn enforce_memory_cap(&mut self, max_memory_bytes: usize) {
-        // First evict oldest complete GOPs (and audio older than the new earliest IDR).
+        // 1. Evict oldest complete GOPs (and audio older than the new earliest IDR).
         while self.retained_bytes() > max_memory_bytes && self.gops.len() > 1 {
             if !self.evict_oldest_gop() {
                 break;
             }
         }
-        // If still over budget with at most one active GOP (or audio-only), evict oldest audio.
+        // 2. With at most one GOP left, evict oldest audio first so audio pressure never
+        //    destroys the sole active video GOP.
         while self.retained_bytes() > max_memory_bytes && self.audio_packets > 0 {
             if !self.evict_oldest_audio_packet() {
+                break;
+            }
+        }
+        // 3. Strict bound: a single GOP whose own footprint exceeds the cap is dropped.
+        while self.retained_bytes() > max_memory_bytes && !self.gops.is_empty() {
+            if !self.evict_oldest_gop() {
                 break;
             }
         }
@@ -505,7 +546,7 @@ impl ReplayRingBuffer {
             state.last_video_duration_us = packet.duration_us;
         }
 
-        let pkt_bytes = packet.byte_len();
+        let pkt_bytes = video_packet_footprint(&packet);
         let was_empty = state.gops.is_empty();
         if packet.is_keyframe {
             let start_pts = packet.pts_us;
@@ -575,7 +616,7 @@ impl ReplayRingBuffer {
             }
         }
 
-        let pkt_bytes = packet.byte_len();
+        let pkt_bytes = audio_packet_footprint(&packet);
         let pkt_pts = packet.pts_us;
         let pkt_dur = packet.duration_us;
         let track_mut = state.audio_tracks.entry(track_id).or_default();
@@ -776,9 +817,18 @@ impl ReplayRingBuffer {
     }
 
     /// Clear all retained GOPs, audio packets, and timestamp tracking state.
+    ///
+    /// Also releases the `VecDeque` heap capacity back to the allocator so a stopped
+    /// pipeline does not keep the session's high-water-mark allocations alive at idle.
+    /// Lifetime diagnostic counters (evictions/drops) are preserved across clears.
     pub fn clear(&self) {
         let mut state = self.state.write();
         state.gops.clear();
+        state.gops.shrink_to_fit();
+        for track in state.audio_tracks.values_mut() {
+            track.packets.clear();
+            track.packets.shrink_to_fit();
+        }
         state.audio_tracks.clear();
         state.video_packets = 0;
         state.video_bytes = 0;

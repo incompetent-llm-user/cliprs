@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use chrono::Local;
 use cliprs_audio::{AudioEngineOptions, MultiTrackAudioEngine, SharedMediaClock};
-use cliprs_buffer::{BufferStats, ClipExporter, ExportReport, PushOutcome, ReplayRingBuffer};
+use cliprs_buffer::{
+    BufferStats, ClipExporter, ExportReport, PushOutcome, ReplayRingBuffer, StorageEnforcement,
+    StorageManager,
+};
 use cliprs_capture::{create_capture_context, sanitize_tag_for_filename};
 use cliprs_common::{
     AppConfig, AudioCodec, AudioTrackKind, CaptureBackend, CaptureTarget, ClipError,
@@ -32,6 +35,9 @@ pub struct PipelineStats {
     pub capture_fallback_reason: Option<String>,
     pub encoder_backend: String,
     pub encoder_is_hardware: bool,
+    /// User-facing warning when the encoder fell back to a lower tier than requested
+    /// (e.g. software AV1 because no hardware AV1 encoder exists on this system).
+    pub encoder_fallback_reason: Option<String>,
     pub captured_frames: u64,
     pub encoded_packets: u64,
     pub keyframes_encoded: u64,
@@ -49,6 +55,7 @@ struct SharedPipelineMetrics {
     capture_fallback_reason: Option<String>,
     encoder_backend: String,
     encoder_is_hardware: bool,
+    encoder_fallback_reason: Option<String>,
     captured_frames: u64,
     encoded_packets: u64,
     keyframes_encoded: u64,
@@ -89,6 +96,8 @@ pub struct RecordingPipeline {
     target_game_hwnd: Option<isize>,
     audio_engine: Arc<Mutex<Option<MultiTrackAudioEngine>>>,
     worker: Option<JoinHandle<()>>,
+    /// Clip library storage cap enforcer for saves into `config.output_dir`.
+    storage: StorageManager,
 }
 
 impl RecordingPipeline {
@@ -99,7 +108,16 @@ impl RecordingPipeline {
     pub fn new(config: AppConfig) -> Result<Self> {
         config.validate()?;
         let ring_buffer = Arc::new(ReplayRingBuffer::new(config.buffer.clone()));
-        let exporter = Arc::new(ClipExporter::new()?);
+        // Bound snapshot-pinned export memory to one ring-buffer cap so rapid save presses
+        // cannot pin unbounded evicted payload via in-flight export snapshots.
+        let exporter = Arc::new(ClipExporter::with_limits(
+            cliprs_buffer::DEFAULT_EXPORT_QUEUE_CAPACITY,
+            config.buffer.max_memory_bytes(),
+        )?);
+        let storage = StorageManager::new(
+            config.storage.max_total_bytes(),
+            config.storage.on_cap,
+        );
 
         Ok(Self {
             config,
@@ -115,6 +133,7 @@ impl RecordingPipeline {
             target_game_hwnd: None,
             audio_engine: Arc::new(Mutex::new(None)),
             worker: None,
+            storage,
         })
     }
 
@@ -230,7 +249,9 @@ impl RecordingPipeline {
             }
         }
         // Encode once at the storage rate. Saving only muxes the existing packets.
-        config.encoder.bitrate_kbps = self.config.video_bitrate_kbps();
+        // Auto-compress (when enabled) applies its effective bitrate here, plus codec /
+        // resolution / fps overrides in Advanced mode.
+        self.config.apply_auto_compress_to(&mut config);
         let ring_buffer = Arc::clone(&self.ring_buffer);
         let running = Arc::clone(&self.running);
         let stop_requested = Arc::clone(&self.stop_requested);
@@ -424,6 +445,7 @@ impl RecordingPipeline {
             capture_fallback_reason: m.capture_fallback_reason.clone(),
             encoder_backend: m.encoder_backend.clone(),
             encoder_is_hardware: m.encoder_is_hardware,
+            encoder_fallback_reason: m.encoder_fallback_reason.clone(),
             captured_frames: m.captured_frames,
             encoded_packets: m.encoded_packets,
             keyframes_encoded: m.keyframes_encoded,
@@ -466,14 +488,84 @@ impl RecordingPipeline {
 
     /// Save the last `duration_secs` (or configured default window) to an auto-named `.mp4`
     /// file inside `config.output_dir`.
+    ///
+    /// Enforces the configured clip-storage cap ([`StorageConfig`]) before dispatching the
+    /// export: depending on `storage.on_cap` this either allows the save, discards the oldest
+    /// clips to make room, or fails with [`ClipError::StorageCapReached`] so the caller can
+    /// prompt the user (ask policy) or surface a blocked save (block policy).
     pub fn save_clip_to_output_dir(
         &self,
         duration_secs: Option<u32>,
     ) -> Result<(PathBuf, Receiver<Result<ExportReport>>)> {
+        self.enforce_storage_cap(duration_secs)?;
         let game_tag = self.metrics.lock().effective_target_name();
         let output_path = self.generate_clip_path(game_tag.as_deref());
         let rx = self.save_clip_async(output_path.clone(), duration_secs)?;
         Ok((output_path, rx))
+    }
+
+    /// Estimated byte size of a clip save of `duration_secs` (default: configured window),
+    /// derived from the effective video + audio bitrates.
+    pub fn estimated_save_bytes(&self, duration_secs: Option<u32>) -> u64 {
+        let secs = duration_secs.unwrap_or(self.config.buffer.duration_secs);
+        let total_kbps = self
+            .config
+            .video_bitrate_kbps()
+            .saturating_add(self.config.active_audio_bitrate_kbps());
+        // kbps * secs = kilobits; / 8 = kilobytes; * 1000 = bytes.
+        (u64::from(total_kbps) * u64::from(secs) * 1000) / 8
+    }
+
+    /// Enforce the configured clip-storage cap for a save into the output directory.
+    fn enforce_storage_cap(&self, duration_secs: Option<u32>) -> Result<()> {
+        let incoming = self.estimated_save_bytes(duration_secs);
+        match self
+            .storage
+            .enforce_before_save(&self.config.output_dir, incoming)
+        {
+            StorageEnforcement::Allowed => Ok(()),
+            StorageEnforcement::DiscardedOldest {
+                deleted,
+                freed_bytes,
+            } => {
+                tracing::info!(
+                    discarded = deleted.len(),
+                    freed_bytes,
+                    "storage cap reached; discarded oldest clips before save"
+                );
+                Ok(())
+            }
+            StorageEnforcement::CapReached {
+                usage_bytes,
+                cap_bytes,
+            } => Err(ClipError::StorageCapReached {
+                usage_bytes,
+                cap_bytes,
+            }),
+        }
+    }
+
+    /// Current `(usage_bytes, cap_bytes)` of the clip library in the output directory.
+    pub fn storage_usage(&self) -> (u64, u64) {
+        (
+            self.storage.measure_usage(&self.config.output_dir),
+            self.storage.cap_bytes(),
+        )
+    }
+
+    /// Grant a session-scoped temporary override of the storage cap (the user chose
+    /// "override the limit" at the ask-on-cap prompt). Not persisted across restarts.
+    pub fn grant_storage_override(&self) {
+        self.storage.grant_temporary_override();
+        tracing::info!("storage cap temporarily overridden for this session");
+    }
+
+    /// Delete oldest clips until a save of `incoming_bytes` fits within the cap, returning
+    /// the deleted paths. Used when the user chooses "discard oldest clips" at the prompt.
+    pub fn discard_oldest_for_storage_cap(&self, incoming_bytes: u64) -> Vec<PathBuf> {
+        self.storage
+            .discard_oldest_to_fit(&self.config.output_dir, incoming_bytes)
+            .0
     }
 
     /// Build a unique, timestamped clip output path inside `config.output_dir`.
@@ -706,6 +798,7 @@ fn run_pipeline_worker(
             let mut m = metrics.lock();
             m.encoder_backend = encoder.name().to_string();
             m.encoder_is_hardware = encoder.is_hardware();
+            m.encoder_fallback_reason = encoder.fallback_notice().map(str::to_owned);
             tracing::info!(
                 encoder = encoder.name(),
                 hardware = encoder.is_hardware(),

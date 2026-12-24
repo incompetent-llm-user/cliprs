@@ -6,7 +6,10 @@
 //! - [`thumbnail`]: Thumbnail PNG and scrubbable `egui` RGBA preview frame extraction.
 //! - [`playback`]: Persistent continuous video preview decoding and real-time multi-track
 //!   audio preview mixing.
+//! - [`codec_support`]: Playback codec compatibility checks that warn when a clip uses a
+//!   codec the current system cannot decode (e.g. HEVC without HEVC Video Extensions).
 
+pub mod codec_support;
 pub mod compress;
 pub mod demux;
 pub mod playback;
@@ -22,6 +25,9 @@ mod tests;
 
 pub use cliprs_common::{AudioTrackInfo, ClipError, ClipMetadata, Result, VideoCodec};
 
+pub use codec_support::{
+    check_clip_playback_compatibility, playback_support_for, CodecPlaybackSupport, DecoderBackend,
+};
 pub use compress::{
     calculate_compression_plan, compress_for_target, CompressOptions, CompressReport,
     CompressionPlan, CompressionTarget, BYTES_PER_MB, DISCORD_FREE_TARGET_MB,

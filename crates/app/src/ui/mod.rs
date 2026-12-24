@@ -143,6 +143,12 @@ enum BgUiEvent {
     ShowInAppOverlay(OverlayNotification),
     MicMuteToggled(bool),
     CaptureRetryFinished,
+    /// A clip save was rejected because the storage cap was reached under the `ask` policy;
+    /// the GUI shows the storage-cap prompt modal.
+    StorageCapReached {
+        usage_bytes: u64,
+        cap_bytes: u64,
+    },
     AutoUploadStarted {
         clip_path: PathBuf,
         progress_bits: Arc<AtomicU32>,
@@ -214,24 +220,102 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         .with_icon(Arc::new(icon));
     let start_minimized = config.start_minimized;
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
         centered: true,
         ..Default::default()
     };
 
-    eframe::run_native(
-        "cliprs",
-        native_options,
-        Box::new(move |cc| {
-            let mut app = CliprsApp::new(cc, config, config_path);
-            if start_minimized {
-                app.pending_start_minimized = true;
+    // GPU memory-pressure hardening (see ARCHITECTURE.md "GPU device loss
+    // mitigation"): cap the presentation engine at one queued frame instead of
+    // wgpu's default of two, shrinking the swapchain memory the GUI holds on the
+    // GPU that is shared with the capture/encode pipeline.
+    native_options
+        .wgpu_options
+        .surface
+        .desired_maximum_frame_latency = Some(1);
+
+    let app_creator: eframe::AppCreator<'_> = Box::new(move |cc: &eframe::CreationContext<'_>| {
+        let mut app = CliprsApp::new(cc, config, config_path);
+        if start_minimized {
+            app.pending_start_minimized = true;
+        }
+        Ok(Box::new(app))
+    });
+
+    // Wrap the event loop in `catch_unwind` so a panic inside eframe/egui-wgpu
+    // (notably the egui-wgpu 0.38.1 device-loss panic in `Renderer::update_buffers`,
+    // upstream emilk/egui#8450) unwinds through the winit event loop — running
+    // `CliprsApp::drop` and therefore `cleanup()` so the recording pipeline, tray
+    // and hotkeys are torn down cleanly — instead of aborting the process
+    // instantly. This requires `panic = "unwind"` in the release profile (set in
+    // the workspace Cargo.toml; previously `panic = "abort"` made this a no-op).
+    let event_loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native("cliprs", native_options, app_creator)
+    }));
+
+    let gpu = crate::gpu_diagnostics::snapshot();
+
+    match event_loop_result {
+        Ok(Ok(())) => {
+            // Clean exit: user quit, or the GPU device-loss mitigation in
+            // `CliprsApp::logic` closed the window before egui-wgpu could panic.
+            if gpu.device_lost {
+                show_gpu_device_lost_dialog(&gpu, None);
             }
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|err| ClipError::Config(format!("failed to launch native cliprs GUI: {err}")))
+            Ok(())
+        }
+        Ok(Err(err)) => Err(ClipError::Config(format!(
+            "failed to launch native cliprs GUI: {err}"
+        ))),
+        Err(panic_payload) => {
+            // A panic unwound out of the winit event loop. `CliprsApp::drop` already
+            // ran during the unwind, so the pipeline/tray/hotkeys were cleaned up
+            // and the crash report was written by the panic hook.
+            let message = crate::logging::panic_payload_message(panic_payload.as_ref());
+            tracing::error!(
+                panic = %message,
+                gpu_device_lost = gpu.device_lost,
+                "native GUI event loop panicked"
+            );
+            if gpu.device_lost {
+                show_gpu_device_lost_dialog(&gpu, Some(&message));
+                Ok(())
+            } else {
+                Err(ClipError::Config(format!(
+                    "native GUI event loop panicked: {message}\n\nDiagnostic log:\n{}",
+                    crate::logging::log_file_path().display()
+                )))
+            }
+        }
+    }
+}
+
+/// Show a native modal explaining that the GPU device was lost and cliprs closed
+/// (or its GUI crashed) because of it, so the user knows to relaunch. Called after
+/// the event loop has exited; `panic_message` is set when the exit was caused by a
+/// caught panic rather than the clean device-loss shutdown path.
+fn show_gpu_device_lost_dialog(
+    gpu: &crate::gpu_diagnostics::GpuDiagnosticsSnapshot,
+    panic_message: Option<&str>,
+) {
+    let mut message = String::from(
+        "The GPU device was lost (driver reset/TDR or out of memory), so cliprs closed its \
+         window to avoid the known egui-wgpu 0.38.1 device-loss crash (emilk/egui#8450, fix \
+         PR #8452 not yet released).\n\n\
+         The recording pipeline was stopped cleanly. Relaunch cliprs to continue recording.\n",
+    );
+    if let Some(detail) = &gpu.device_lost_detail {
+        message.push_str(&format!("\nDevice loss: {detail}\n"));
+    }
+    if let Some(panic) = panic_message {
+        message.push_str(&format!("\nPanic: {panic}\n"));
+    }
+    message.push_str(&format!(
+        "\nDiagnostic log:\n{}",
+        crate::logging::log_file_path().display()
+    ));
+    crate::logging::show_fatal_error_dialog("cliprs stopped: GPU device lost", &message);
 }
 
 /// Root native `eframe` application state for the `cliprs` desktop shell.
@@ -267,13 +351,19 @@ pub struct CliprsApp {
     editor: ClipEditor,
     settings: SettingsView,
     toast: Option<Toast>,
+    /// Pending ask-on-cap storage prompt `(usage_bytes, cap_bytes)` awaiting user choice.
+    pending_storage_cap: Option<(u64, u64)>,
     hud_overlay: InAppOverlayState,
     #[cfg(target_os = "macos")]
     screen_access_missing: bool,
     capture_retry_in_progress: bool,
+    /// Last encoder fallback reason already surfaced via toast (dedup across stats polls).
+    encoder_fallback_toasted: Option<String>,
     pending_start_minimized: bool,
     force_quit: Arc<AtomicBool>,
     cleaned_up: bool,
+    /// Set once the GPU device-loss mitigation has initiated a clean window close.
+    gpu_loss_handled: bool,
 }
 
 impl CliprsApp {
@@ -281,6 +371,22 @@ impl CliprsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig, config_path: PathBuf) -> Self {
         apply_cliprs_theme(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+
+        // Arm GPU device-loss diagnostics (wgpu uncaptured error handler +
+        // device-lost callback) on the device eframe created. See the
+        // `gpu_diagnostics` module docs for the egui-wgpu 0.38.1 crash this
+        // mitigates (upstream emilk/egui#8450).
+        if let Some(render_state) = &cc.wgpu_render_state {
+            crate::gpu_diagnostics::install(
+                &render_state.device,
+                Some(&render_state.adapter),
+                &cc.egui_ctx,
+            );
+        } else {
+            tracing::warn!(
+                "wgpu render state unavailable; GPU device-loss diagnostics not installed"
+            );
+        }
 
         let mut startup_toast: Option<Toast> = None;
 
@@ -465,13 +571,16 @@ impl CliprsApp {
             editor: ClipEditor::new(),
             settings,
             toast: startup_toast,
+            pending_storage_cap: None,
             hud_overlay: InAppOverlayState::new(),
             #[cfg(target_os = "macos")]
             screen_access_missing: !cliprs_capture::has_screen_recording_permission(),
             capture_retry_in_progress: false,
+            encoder_fallback_toasted: None,
             pending_start_minimized: false,
             force_quit,
             cleaned_up: false,
+            gpu_loss_handled: false,
         }
     }
 
@@ -479,6 +588,9 @@ impl CliprsApp {
     pub fn set_active_tab(&mut self, tab: ActiveTab) {
         if self.active_tab == ActiveTab::Editor && tab != ActiveTab::Editor {
             self.editor.stop_playback();
+            // Free the decoded preview audio (up to hundreds of MB for long multi-track
+            // clips) when leaving the editor; it is re-decoded lazily on next playback.
+            self.editor.release_decoded_audio();
         }
         self.active_tab = tab;
     }
@@ -654,6 +766,18 @@ impl CliprsApp {
         if let Some(guard) = self.pipeline.try_lock() {
             self.has_pipeline = guard.is_some();
             self.last_pipeline_stats = guard.as_ref().map(RecordingPipeline::stats);
+        }
+        // Surface encoder tier fallbacks (e.g. software AV1 because no hardware AV1
+        // encoder exists) exactly once per distinct reason.
+        let fallback = self
+            .last_pipeline_stats
+            .as_ref()
+            .and_then(|s| s.encoder_fallback_reason.clone());
+        if let Some(reason) = fallback {
+            if self.encoder_fallback_toasted.as_deref() != Some(reason.as_str()) {
+                self.encoder_fallback_toasted = Some(reason.clone());
+                self.show_toast(ToastKind::Error, reason);
+            }
         }
     }
 
@@ -1299,6 +1423,15 @@ impl CliprsApp {
                     self.refresh_pipeline_stats_nonblocking();
                     force_tray_refresh = true;
                 }
+                BgUiEvent::StorageCapReached {
+                    usage_bytes,
+                    cap_bytes,
+                } => {
+                    self.pending_storage_cap = Some((usage_bytes, cap_bytes));
+                    // Make sure the window is visible so the prompt can be answered.
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                }
                 BgUiEvent::AutoUploadStarted {
                     clip_path,
                     progress_bits,
@@ -1744,6 +1877,63 @@ impl CliprsApp {
         }
     }
 
+    /// Render the ask-on-cap storage prompt modal and apply the user's choice.
+    fn render_storage_cap_prompt(&mut self, ctx: &Context) {
+        let Some((usage_bytes, cap_bytes)) = self.pending_storage_cap else {
+            return;
+        };
+        let Some(choice) = components::storage_cap_modal(ctx, usage_bytes, cap_bytes) else {
+            return;
+        };
+        self.pending_storage_cap = None;
+
+        match choice {
+            components::StorageCapChoice::Cancel => {}
+            components::StorageCapChoice::OverrideSession => {
+                {
+                    let guard = self.pipeline.lock();
+                    if let Some(p) = guard.as_ref() {
+                        p.grant_storage_override();
+                    }
+                }
+                self.show_toast(
+                    ToastKind::Info,
+                    "Storage limit overridden for this session".to_string(),
+                );
+                // Retry the save that was blocked by the cap.
+                let _ = self.bg_cmd_tx.try_send(BgCommand::SaveClip);
+            }
+            components::StorageCapChoice::DiscardOldest => {
+                let deleted = {
+                    let guard = self.pipeline.lock();
+                    guard
+                        .as_ref()
+                        .map(|p| {
+                            let incoming = p.estimated_save_bytes(None);
+                            p.discard_oldest_for_storage_cap(incoming)
+                        })
+                        .unwrap_or_default()
+                };
+                if deleted.is_empty() {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "No clips could be discarded to free space".to_string(),
+                    );
+                    return;
+                }
+                self.show_toast(
+                    ToastKind::Success,
+                    format!("Discarded {} oldest clip(s) to free space", deleted.len()),
+                );
+                // Library contents changed on disk; rescan so deleted cards disappear.
+                self.library
+                    .request_scan(self.config.output_dir.clone(), ctx.clone());
+                // Retry the save that was blocked by the cap.
+                let _ = self.bg_cmd_tx.try_send(BgCommand::SaveClip);
+            }
+        }
+    }
+
     fn render_toast_overlay(&mut self, ctx: &Context) {
         let Some(ref toast) = self.toast else {
             return;
@@ -1878,6 +2068,41 @@ impl CliprsApp {
         true
     }
 
+    /// GPU device-loss mitigation (see the [`crate::gpu_diagnostics`] module docs):
+    /// when the wgpu device-lost callback fires, close the window cleanly before
+    /// egui-wgpu 0.38.1 panics on the dead device in `Renderer::update_buffers`.
+    ///
+    /// Runs from [`eframe::App::logic`], which eframe calls every frame *before*
+    /// painting — and even while the window is hidden/occluded, where the
+    /// logic-only pass performs no paint at all (the common "crash on idle"
+    /// scenario for a tray recorder; in that case the clean close wins the race
+    /// and no panic ever occurs). When the window is visible the current frame
+    /// still paints after `logic` returns; if the device is already dead that
+    /// paint panics, but `catch_unwind` in [`run_gui`] catches it after the
+    /// unwind has run `Drop`/`cleanup`.
+    ///
+    /// `force_quit` is set so the `close_to_tray` interception in
+    /// [`Self::poll_background_events`] does not cancel the close.
+    fn handle_gpu_device_loss(&mut self, ctx: &Context) {
+        if self.gpu_loss_handled || !crate::gpu_diagnostics::is_device_lost() {
+            return;
+        }
+        self.gpu_loss_handled = true;
+
+        let snapshot = crate::gpu_diagnostics::snapshot();
+        tracing::error!(
+            detail = %snapshot.device_lost_detail.as_deref().unwrap_or("<unknown>"),
+            "GPU device lost; closing the window cleanly before egui-wgpu panics on the dead device"
+        );
+        self.show_toast(
+            ToastKind::Error,
+            "GPU device lost (driver reset or out of memory) — closing cliprs safely. \
+             Relaunch to continue recording.",
+        );
+        self.force_quit.store(true, Ordering::SeqCst);
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
     fn cleanup(&mut self) {
         if self.cleaned_up {
             return;
@@ -1915,6 +2140,7 @@ impl Drop for CliprsApp {
 
 impl eframe::App for CliprsApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_gpu_device_loss(ctx);
         self.poll_background_events(ctx);
     }
 
@@ -2132,6 +2358,7 @@ impl eframe::App for CliprsApp {
             });
 
         self.render_toast_overlay(&ctx);
+        self.render_storage_cap_prompt(&ctx);
         let screen = ctx.content_rect();
         let top_chrome = header::HEIGHT + if banner_visible { 104.0 } else { 56.0 };
         let hud_bounds = Rect::from_min_max(
@@ -2646,6 +2873,23 @@ fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
         Some(Err(err)) => {
             let err_text = err.to_string();
             tracing::warn!(error = %err_text, "could not save replay clip");
+            // Under the ask-on-cap policy, surface the interactive storage prompt instead of
+            // a plain error toast so the user can discard oldest / override / cancel.
+            if let cliprs_common::ClipError::StorageCapReached {
+                usage_bytes,
+                cap_bytes,
+            } = err
+            {
+                let policy = ctx.config.lock().storage.on_cap;
+                if policy == cliprs_common::StorageCapPolicy::Ask {
+                    let _ = ctx.ui_tx.try_send(BgUiEvent::StorageCapReached {
+                        usage_bytes,
+                        cap_bytes,
+                    });
+                    ctx.egui_ctx.request_repaint();
+                    return;
+                }
+            }
             let overlay_cfg = ctx.config.lock().overlay.clone();
             if overlay_cfg.enabled {
                 let notif = OverlayNotification::error(err_text);

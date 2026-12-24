@@ -2,6 +2,10 @@
 //!
 //! Uses `MFTEnumEx` against `MFT_CATEGORY_VIDEO_ENCODER` and classifies discovered MFTs
 //! by GPU vendor priority: **NVENC -> AMD AMF -> Intel QuickSync -> other hardware -> software**.
+//!
+//! Hardware MFTs are gated behind [`super::gpu`] DXGI adapter detection: an MFT
+//! classified as NVENC/AMF/QuickSync is only offered when a matching physical GPU vendor
+//! is actually present, so driver leftovers never advertise encoders for absent GPUs.
 
 use std::ptr;
 
@@ -18,6 +22,7 @@ use windows_core::PWSTR;
 
 use crate::{classify_encoder_vendor, EncoderDescriptor, EncoderVendor};
 
+use super::gpu::GpuVendorPresence;
 use super::{codec_to_mf_subtype, MfSessionGuard};
 
 /// Metadata describing an enumerated Windows Media Foundation video encoder MFT.
@@ -124,6 +129,25 @@ pub(crate) fn select_and_activate_mft(
     );
 
     let mut candidates: Vec<EnumeratedMft> = Vec::new();
+
+    // Fail fast with a clear reason when the user explicitly requested a hardware
+    // vendor whose GPU is not present in this system.
+    let requested_vendor = match preference {
+        EncoderPreference::Nvenc => Some(EncoderVendor::Nvenc),
+        EncoderPreference::Amf => Some(EncoderVendor::Amf),
+        EncoderPreference::QuickSync => Some(EncoderVendor::QuickSync),
+        _ => None,
+    };
+    if let Some(vendor) = requested_vendor {
+        let presence = GpuVendorPresence::cached();
+        if !presence.is_encoder_vendor_present(vendor) {
+            return Err(ClipError::Encoder(format!(
+                "{vendor} encoder requested but no matching GPU was detected via DXGI ({}); \
+                 select a different encoder or Auto",
+                presence.summary()
+            )));
+        }
+    }
 
     match preference {
         EncoderPreference::Auto => {
@@ -235,6 +259,22 @@ fn enumerate_mfts_with_flags(
 
             let (vendor, preference, priority) =
                 classify_encoder_vendor(&friendly_name, is_hardware);
+
+            // Gate hardware MFTs behind actual GPU vendor presence: driver packages can
+            // register NVENC/AMF/QuickSync MFTs even when no matching GPU is installed.
+            // Offering those encoders would always fail at activation time.
+            if is_hardware
+                && !GpuVendorPresence::cached().is_encoder_vendor_present(vendor)
+            {
+                warn!(
+                    name = %friendly_name,
+                    vendor = ?vendor,
+                    %codec,
+                    "skipping hardware encoder MFT: no matching GPU vendor detected via DXGI"
+                );
+                continue;
+            }
+
             let id = format!("mf-{}-{}", codec.as_str(), vendor.slug());
 
             entries.push(EnumeratedMft {

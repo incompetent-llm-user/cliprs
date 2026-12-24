@@ -653,6 +653,17 @@ fn run_info(config: &AppConfig, config_path: &std::path::Path) {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        println!("\nDetected GPUs (DXGI):");
+        let presence = cliprs_encoder::GpuVendorPresence::cached();
+        println!("  {}", presence.summary());
+        println!(
+            "  Hardware encoder gating: NVENC={} AMF={} QuickSync={}",
+            presence.nvidia, presence.amd, presence.intel
+        );
+    }
+
     println!("\nDetected Displays:");
     let displays = enumerate_displays();
     if displays.is_empty() {

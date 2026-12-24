@@ -5,7 +5,8 @@
 //! dropping live video/audio frames.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,13 @@ use crate::webm_muxer::write_webm_to_file;
 
 /// Default bounded export queue depth so rapid save presses never grow RAM unboundedly.
 pub const DEFAULT_EXPORT_QUEUE_CAPACITY: usize = 16;
+
+/// Default cap on the total payload bytes pinned by queued + in-flight export snapshots
+/// (256 MiB). Snapshots share `Bytes` allocations with the ring buffer via refcounts, so
+/// evicted ring memory stays alive while a snapshot references it; bounding the in-flight
+/// byte total keeps those pinned allocations from accumulating without limit when the user
+/// mashes the save hotkey.
+pub const DEFAULT_EXPORT_MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 
 static NEXT_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -43,30 +51,50 @@ pub type ExportJob = (ClipSnapshot, PathBuf, Option<Sender<Result<ExportReport>>
 pub struct ClipExporter {
     tx: Mutex<Option<Sender<ExportJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Payload bytes currently pinned by queued + in-flight snapshots.
+    inflight_bytes: Arc<AtomicUsize>,
+    /// Maximum total payload bytes allowed across queued + in-flight snapshots.
+    max_inflight_bytes: usize,
 }
 
 impl std::fmt::Debug for ClipExporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipExporter")
             .field("pending_jobs", &self.pending_jobs())
+            .field("inflight_bytes", &self.inflight_bytes())
+            .field("max_inflight_bytes", &self.max_inflight_bytes)
             .finish()
     }
 }
 
 impl ClipExporter {
-    /// Spawn a new async clip exporter with [`DEFAULT_EXPORT_QUEUE_CAPACITY`].
+    /// Spawn a new async clip exporter with [`DEFAULT_EXPORT_QUEUE_CAPACITY`] and
+    /// [`DEFAULT_EXPORT_MAX_INFLIGHT_BYTES`].
     pub fn new() -> Result<Self> {
-        Self::with_capacity(DEFAULT_EXPORT_QUEUE_CAPACITY)
+        Self::with_limits(
+            DEFAULT_EXPORT_QUEUE_CAPACITY,
+            DEFAULT_EXPORT_MAX_INFLIGHT_BYTES,
+        )
     }
 
-    /// Spawn a new async clip exporter with an explicit bounded channel capacity.
+    /// Spawn a new async clip exporter with an explicit bounded channel capacity and the
+    /// default in-flight byte budget.
     pub fn with_capacity(capacity: usize) -> Result<Self> {
+        Self::with_limits(capacity, DEFAULT_EXPORT_MAX_INFLIGHT_BYTES)
+    }
+
+    /// Spawn a new async clip exporter with explicit queue capacity and an explicit cap on
+    /// total payload bytes pinned by queued + in-flight snapshots.
+    pub fn with_limits(capacity: usize, max_inflight_bytes: usize) -> Result<Self> {
         let cap = capacity.max(1);
         let (tx, rx) = bounded::<ExportJob>(cap);
 
+        let inflight_bytes = Arc::new(AtomicUsize::new(0));
+        let worker_inflight = Arc::clone(&inflight_bytes);
+
         let handle = thread::Builder::new()
             .name("cliprs-muxer".to_string())
-            .spawn(move || run_muxer_loop(rx))
+            .spawn(move || run_muxer_loop(rx, worker_inflight))
             .map_err(|err| {
                 ClipError::Muxer(format!("failed to spawn cliprs-muxer thread: {err}"))
             })?;
@@ -74,6 +102,8 @@ impl ClipExporter {
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
+            inflight_bytes,
+            max_inflight_bytes,
         })
     }
 
@@ -90,6 +120,10 @@ impl ClipExporter {
     }
 
     /// Enqueue `(snapshot, output_path, reply)` non-blockingly onto the `cliprs-muxer` thread.
+    ///
+    /// Rejects the job when either the queue is full or the snapshot's payload bytes would
+    /// push the total in-flight pinned bytes over `max_inflight_bytes`, so snapshot-pinned
+    /// `Bytes` allocations (which keep evicted ring memory alive via refcounts) stay bounded.
     pub fn submit(
         &self,
         snapshot: ClipSnapshot,
@@ -103,20 +137,49 @@ impl ClipExporter {
             ));
         };
 
-        tx.try_send((snapshot, output_path, reply))
-            .map_err(|err| match err {
+        let job_bytes = snapshot.total_payload_bytes();
+        let budget = self.max_inflight_bytes;
+        // Atomically reserve the job's bytes so concurrent submitters cannot both pass the
+        // check. A single job is always admitted when nothing else is in flight (cur == 0) so
+        // one oversized snapshot can never deadlock the queue; concurrent jobs are bounded by
+        // the budget.
+        let reserved = self.inflight_bytes.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| {
+                let next = cur.saturating_add(job_bytes);
+                (cur == 0 || next <= budget).then_some(next)
+            },
+        );
+        if reserved.is_err() {
+            let inflight = self.inflight_bytes.load(Ordering::Acquire);
+            return Err(ClipError::Buffer(format!(
+                "clip export byte budget exhausted ({inflight} + {job_bytes} > {budget} bytes in flight); wait for an in-flight save to finish"
+            )));
+        }
+
+        if let Err(err) = tx.try_send((snapshot, output_path, reply)) {
+            self.inflight_bytes.fetch_sub(job_bytes, Ordering::AcqRel);
+            return Err(match err {
                 TrySendError::Full(_) => ClipError::Buffer(
                     "clip export queue is full; wait for an in-flight save to finish".to_string(),
                 ),
                 TrySendError::Disconnected(_) => {
                     ClipError::ChannelClosed("cliprs-muxer worker thread disconnected".to_string())
                 }
-            })
+            });
+        }
+        Ok(())
     }
 
     /// Number of queued clip export jobs awaiting muxing.
     pub fn pending_jobs(&self) -> usize {
         self.tx.lock().as_ref().map_or(0, Sender::len)
+    }
+
+    /// Total payload bytes currently pinned by queued + in-flight export snapshots.
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight_bytes.load(Ordering::Acquire)
     }
 
     /// Close the submission queue, wait for all already-queued clips to finish writing,
@@ -172,8 +235,9 @@ pub fn build_clip_metadata(
     }
 }
 
-fn run_muxer_loop(rx: Receiver<ExportJob>) {
+fn run_muxer_loop(rx: Receiver<ExportJob>, inflight_bytes: Arc<AtomicUsize>) {
     while let Ok((snapshot, output_path, reply)) = rx.recv() {
+        let job_bytes = snapshot.total_payload_bytes();
         let started = Instant::now();
         let created_at = Utc::now();
         let use_webm = snapshot.video_codec.is_webm()
@@ -217,5 +281,8 @@ fn run_muxer_loop(rx: Receiver<ExportJob>) {
         if let Some(reply_tx) = reply {
             let _ = reply_tx.send(outcome);
         }
+
+        // Release the snapshot's pinned payload bytes once the job finishes (success or error).
+        inflight_bytes.fetch_sub(job_bytes, Ordering::AcqRel);
     }
 }

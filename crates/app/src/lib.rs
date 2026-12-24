@@ -6,6 +6,7 @@ pub mod autodetect;
 pub mod chime;
 pub mod cli;
 pub mod daemon;
+pub mod gpu_diagnostics;
 pub mod hotkey;
 pub mod logging;
 pub mod nestrip;

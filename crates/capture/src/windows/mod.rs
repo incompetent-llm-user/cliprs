@@ -7,8 +7,8 @@ pub mod wgc;
 
 pub use d3d11::D3D11CaptureDevice;
 pub use detector::{
-    detect_active_game, enumerate_monitors, enumerate_windows, is_game_process_alive,
-    monitor_by_index, primary_monitor,
+    detect_active_game, enumerate_monitors, enumerate_windows, foreground_window_id,
+    is_game_process_alive, monitor_by_index, primary_monitor,
 };
 pub use wgc::WgcCaptureBackend;
 

@@ -395,6 +395,23 @@ pub fn detect_active_game(allowlist: &[String]) -> Option<CapturedWindowInfo> {
     }
 }
 
+/// Cheap identity query for the currently focused top-level window.
+///
+/// - On Windows: returns the foreground `HWND` as `isize` (a single `GetForegroundWindow`
+///   call) so pollers can skip expensive full window inspection while the foreground window
+///   is unchanged.
+/// - On other platforms: returns `None` (callers should always perform full inspection).
+pub fn foreground_window_id() -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::foreground_window_id()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Returns `true` if the tracked game window or process is still alive (even when unfocused
 /// or minimized after Alt-Tab), so replay buffering can continue in the background.
 pub fn is_game_process_alive(pid: u32, hwnd: isize) -> bool {

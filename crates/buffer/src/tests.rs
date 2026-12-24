@@ -442,10 +442,18 @@ fn hard_memory_cap_audio_eviction_and_oversized_single_gop_edge_cases() {
     assert!(ring.stats().evicted_audio_packets > 0);
 
     // Edge case 3: Single GOP that itself exceeds cap_bytes.
-    // Buffer keeps at most the single active GOP, evicts all excess audio, does not panic,
-    // and immediately evicts the oversized GOP as soon as a smaller new IDR arrives.
+    // The cap is strict: the oversized GOP is dropped immediately (buffer refills from the
+    // next IDR), retained_bytes never exceeds the cap, and audio is kept while it fits.
     let ring2 = ReplayRingBuffer::with_max_memory_bytes(cfg, cap_bytes);
     ring2.push_video(make_video_pkt(0, 0, 33_333, true, 6_000, true, None));
+    let stats_oversized = ring2.stats();
+    assert_eq!(
+        stats_oversized.gop_count, 0,
+        "a single GOP larger than the cap must be evicted to keep the cap strict"
+    );
+    assert!(stats_oversized.retained_bytes <= cap_bytes);
+
+    // Audio that fits within the cap is retained while no video GOP is present.
     ring2.push_audio(make_aac_pkt(
         1,
         AudioTrackKind::GameSystem,
@@ -454,11 +462,12 @@ fn hard_memory_cap_audio_eviction_and_oversized_single_gop_edge_cases() {
         vec![0xCC; 200],
         None,
     ));
-    let stats_oversized = ring2.stats();
-    assert_eq!(stats_oversized.gop_count, 1);
-    assert_eq!(stats_oversized.audio_packets, 0);
+    let stats_audio = ring2.stats();
+    assert_eq!(stats_audio.gop_count, 0);
+    assert_eq!(stats_audio.audio_packets, 1);
+    assert!(stats_audio.retained_bytes <= cap_bytes);
 
-    // New smaller IDR arrives -> oversized previous GOP is immediately evicted and we're back <= cap!
+    // New smaller IDR arrives -> buffering resumes cleanly and stays within the cap.
     ring2.push_video(make_video_pkt(
         2_000_000, 2_000_000, 33_333, true, 500, true, None,
     ));

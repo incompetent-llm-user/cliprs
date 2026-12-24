@@ -544,8 +544,173 @@ impl NestripConfig {
     }
 }
 
+/// Strategy used by the auto-compress feature when `AppConfig::auto_compress` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCompressMode {
+    /// Derive the video bitrate from a target maximum clip file size (in MB) and the
+    /// configured replay duration, so saved clips fit within the target.
+    #[default]
+    Basic,
+    /// Full manual override of the capture/encoder options used for saved clips
+    /// (codec, bitrate, resolution scaling, and frame rate).
+    Advanced,
+}
+
+impl AutoCompressMode {
+    /// Short human-readable label for settings UI controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Basic => "Basic",
+            Self::Advanced => "Advanced",
+        }
+    }
+}
+
+/// Configuration for the auto-compress feature (`AppConfig::auto_compress`).
+///
+/// Persisted as the `[auto_compress_options]` table in `config.toml`; absent tables in older
+/// configuration files deserialize to [`AutoCompressConfig::default`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoCompressConfig {
+    /// Whether auto-compress derives bitrate from a target file size ([`AutoCompressMode::Basic`])
+    /// or applies explicit encoder overrides ([`AutoCompressMode::Advanced`]).
+    pub mode: AutoCompressMode,
+    /// Basic mode: maximum target clip size in megabytes (`1.0..=10240.0`).
+    pub target_size_mb: f64,
+    /// Advanced mode: video codec override for saved clips.
+    pub codec: VideoCodec,
+    /// Advanced mode: target video bitrate in kbps (`500..=150000`).
+    pub bitrate_kbps: u32,
+    /// Advanced mode: output resolution scaling override.
+    pub resolution: ResolutionPreset,
+    /// Advanced mode: capture/encode frame rate override (`1..=240`).
+    pub fps: u32,
+}
+
+impl Default for AutoCompressConfig {
+    fn default() -> Self {
+        Self {
+            mode: AutoCompressMode::Basic,
+            target_size_mb: 25.0,
+            codec: VideoCodec::H264,
+            bitrate_kbps: 4_000,
+            resolution: ResolutionPreset::P1080,
+            fps: 30,
+        }
+    }
+}
+
+impl AutoCompressConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.target_size_mb.is_finite() || !(1.0..=10_240.0).contains(&self.target_size_mb) {
+            return Err(ClipError::Config(format!(
+                "auto_compress_options.target_size_mb must be in 1.0..=10240.0, got {}",
+                self.target_size_mb
+            )));
+        }
+        if !(500..=150_000).contains(&self.bitrate_kbps) {
+            return Err(ClipError::Config(format!(
+                "auto_compress_options.bitrate_kbps must be in 500..=150000, got {}",
+                self.bitrate_kbps
+            )));
+        }
+        if !(1..=240).contains(&self.fps) {
+            return Err(ClipError::Config(format!(
+                "auto_compress_options.fps must be in 1..=240, got {}",
+                self.fps
+            )));
+        }
+        if let ResolutionPreset::Custom { width, height } = self.resolution {
+            if width < 64 || height < 64 || width > 7680 || height > 4320 {
+                return Err(ClipError::Config(format!(
+                    "auto_compress_options custom resolution {}x{} out of bounds (64x64..=7680x4320)",
+                    width, height
+                )));
+            }
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err(ClipError::Config(format!(
+                    "auto_compress_options custom resolution {}x{} must use even dimensions",
+                    width, height
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+/// Policy applied when a new clip save would exceed the configured storage cap
+/// ([`StorageConfig::max_total_gb`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageCapPolicy {
+    /// Ask the user at save time (the GUI prompts: discard oldest clips, temporarily
+    /// override the limit for this session, or cancel the save).
+    #[default]
+    Ask,
+    /// Automatically delete the oldest clips in the output directory until the new clip fits.
+    DiscardOldest,
+    /// Configured override: ignore the cap entirely.
+    Override,
+    /// Reject new clip saves while the cap is exceeded.
+    Block,
+}
+
+impl StorageCapPolicy {
+    /// Short human-readable label for settings UI controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask each time",
+            Self::DiscardOldest => "Discard oldest clips",
+            Self::Override => "Override limit",
+            Self::Block => "Block new saves",
+        }
+    }
+}
+
+/// Clip library storage cap settings, persisted as the `[storage]` table in `config.toml`.
+///
+/// Absent tables in older configuration files deserialize to [`StorageConfig::default`]
+/// (10 GB cap, ask-on-cap policy).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Maximum combined size of recorded clips in the output directory, in whole GB
+    /// (`0` disables the cap; default 10 GB).
+    pub max_total_gb: u32,
+    /// Policy applied when a new clip save would exceed the cap.
+    pub on_cap: StorageCapPolicy,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            max_total_gb: 10,
+            on_cap: StorageCapPolicy::Ask,
+        }
+    }
+}
+
+impl StorageConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_total_gb > 100_000 {
+            return Err(ClipError::Config(format!(
+                "storage.max_total_gb must be in 0..=100000 (0 disables the cap), got {}",
+                self.max_total_gb
+            )));
+        }
+        Ok(())
+    }
+
+    /// Storage cap in bytes; `0` disables enforcement.
+    pub fn max_total_bytes(&self) -> u64 {
+        u64::from(self.max_total_gb).saturating_mul(1024 * 1024 * 1024)
+    }
 }
 
 /// Top-level `cliprs` user configuration persisted as TOML.
@@ -554,6 +719,9 @@ fn default_true() -> bool {
 pub struct AppConfig {
     pub clip_everything: bool,
     pub auto_compress: bool,
+    /// Auto-compress behavior configuration (target size or advanced encoder overrides).
+    #[serde(default)]
+    pub auto_compress_options: AutoCompressConfig,
     pub capture: CaptureConfig,
     pub encoder: EncoderConfig,
     pub buffer: BufferConfig,
@@ -563,6 +731,9 @@ pub struct AppConfig {
     pub overlay: OverlayConfig,
     #[serde(default)]
     pub nestrip: NestripConfig,
+    /// Clip library storage cap (`[storage]` table).
+    #[serde(default)]
+    pub storage: StorageConfig,
     pub output_dir: PathBuf,
     pub start_with_windows: bool,
     pub start_minimized: bool,
@@ -579,6 +750,7 @@ impl Default for AppConfig {
         Self {
             clip_everything: false,
             auto_compress: false,
+            auto_compress_options: AutoCompressConfig::default(),
             capture: CaptureConfig::default(),
             encoder: EncoderConfig::default(),
             buffer: BufferConfig::default(),
@@ -586,6 +758,7 @@ impl Default for AppConfig {
             hotkeys: HotkeyConfig::default(),
             overlay: OverlayConfig::default(),
             nestrip: NestripConfig::default(),
+            storage: StorageConfig::default(),
             output_dir: Self::default_output_dir(),
             start_with_windows: false,
             start_minimized: false,
@@ -638,12 +811,44 @@ impl AppConfig {
         !self.uses_portal() && (self.games_only() || self.capture.target == CaptureTarget::AutoGame)
     }
 
+    /// Effective encoded video bitrate in kbps after applying auto-compress (when enabled).
+    ///
+    /// - Disabled: the configured `encoder.bitrate_kbps`.
+    /// - Basic mode: bitrate derived from `auto_compress_options.target_size_mb` and the replay
+    ///   duration (minus active audio bitrate), clamped to `500..=encoder.bitrate_kbps` so
+    ///   auto-compress only ever reduces quality.
+    /// - Advanced mode: the explicit `auto_compress_options.bitrate_kbps` override.
     pub fn video_bitrate_kbps(&self) -> u32 {
         let rate = self.encoder.bitrate_kbps;
-        if self.auto_compress {
-            (rate * 2 / 5).max(500)
-        } else {
-            rate
+        if !self.auto_compress {
+            return rate;
+        }
+        match self.auto_compress_options.mode {
+            AutoCompressMode::Basic => {
+                let duration_secs = f64::from(self.buffer.duration_secs).max(1.0);
+                let total_kbps =
+                    (self.auto_compress_options.target_size_mb * 8000.0 / duration_secs) as u32;
+                total_kbps
+                    .saturating_sub(self.active_audio_bitrate_kbps())
+                    .clamp(500, rate.max(500))
+            }
+            AutoCompressMode::Advanced => self.auto_compress_options.bitrate_kbps,
+        }
+    }
+
+    /// Apply auto-compress encoder overrides to a pipeline-bound clone of this configuration.
+    ///
+    /// Always applies the effective (possibly reduced) video bitrate; in
+    /// [`AutoCompressMode::Advanced`] also overrides codec, resolution scaling, and frame rate.
+    pub fn apply_auto_compress_to(&self, pipeline_config: &mut AppConfig) {
+        if !self.auto_compress {
+            return;
+        }
+        pipeline_config.encoder.bitrate_kbps = self.video_bitrate_kbps();
+        if self.auto_compress_options.mode == AutoCompressMode::Advanced {
+            pipeline_config.encoder.codec = self.auto_compress_options.codec;
+            pipeline_config.capture.resolution = self.auto_compress_options.resolution;
+            pipeline_config.capture.fps = self.auto_compress_options.fps;
         }
     }
 
@@ -723,6 +928,8 @@ impl AppConfig {
         self.hotkeys.validate()?;
         self.overlay.validate()?;
         self.nestrip.validate()?;
+        self.auto_compress_options.validate()?;
+        self.storage.validate()?;
         if self.output_dir.as_os_str().is_empty() {
             return Err(ClipError::Config(
                 "output_dir must not be empty".to_string(),

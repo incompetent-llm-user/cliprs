@@ -173,9 +173,15 @@ pub fn format_crash_report(
 }
 
 fn extract_panic_message(info: &PanicHookInfo<'_>) -> String {
-    if let Some(s) = info.payload().downcast_ref::<&str>() {
+    panic_payload_message(info.payload())
+}
+
+/// Extract a human-readable message from a panic payload (either from
+/// [`PanicHookInfo::payload`] or from a [`std::panic::catch_unwind`] error).
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
-    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+    } else if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else {
         "non-string panic payload".to_string()
@@ -190,6 +196,14 @@ fn write_crash_report_to(path: &Path, report: &str) -> io::Result<()> {
 
 /// Install a process-wide panic hook that writes a full diagnostic crash report and backtrace to
 /// `<data_dir>/cliprs/cliprs-crash.log` while preserving any previously registered hook.
+///
+/// Before writing the report, the hook snapshots the wgpu GPU diagnostic state
+/// ([`crate::gpu_diagnostics`]) — device-lost flag, loss reason, uncaptured error
+/// count, adapter info — and appends it to the report, so crashes caused by the
+/// egui-wgpu 0.38.1 device-loss panic (upstream emilk/egui#8450) are self-explanatory.
+/// A one-line correlation entry is also appended directly to `cliprs.log` (via a
+/// separate file handle, deliberately not through the tracing subscriber's shared
+/// lock, to avoid any deadlock risk inside a panic context).
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -203,9 +217,39 @@ pub fn install_panic_hook() {
         let message = extract_panic_message(info);
         let backtrace = Backtrace::force_capture().to_string();
 
-        let report = format_crash_report(&timestamp, thread_name, &location, &message, &backtrace);
+        // Snapshot the wgpu device state before writing the crash report.
+        let gpu = crate::gpu_diagnostics::snapshot();
+        let gpu_section = gpu.crash_report_section(&message, &location);
+
+        let mut report =
+            format_crash_report(&timestamp, thread_name, &location, &message, &backtrace);
+        report.push_str(&gpu_section);
+
         let crash_path = crash_log_path();
         let _ = write_crash_report_to(&crash_path, &report);
+
+        // Correlate the panic in the runtime log so cliprs.log alone tells the story.
+        // Open in pure append mode (no size-based truncation): at panic time we
+        // must never destroy the diagnostic history we are correlating against.
+        let correlation = format!(
+            "PANIC timestamp={timestamp} thread={thread_name} location={location} \
+             message={message:?} gpu_device_lost={} gpu_loss_detail={:?} \
+             gpu_uncaptured_errors={} gpu_last_error={:?}\n",
+            gpu.device_lost,
+            gpu.device_lost_detail,
+            gpu.uncaptured_error_count,
+            gpu.last_uncaptured_error,
+        );
+        let append_result = fs::create_dir_all(logs_dir()).and_then(|_| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_file_path())
+        });
+        if let Ok(mut file) = append_result {
+            let _ = file.write_all(correlation.as_bytes());
+            let _ = file.flush();
+        }
 
         previous(info);
     }));

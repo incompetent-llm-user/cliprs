@@ -64,6 +64,16 @@ pub trait VideoEncoder: Send {
     fn codec_config(&self) -> Option<Bytes> {
         None
     }
+
+    /// User-facing notice when the encoder fell back to a lower tier than the
+    /// configuration requested (e.g. software encoding because no hardware encoder
+    /// supports the selected codec on this system).
+    ///
+    /// Populated during [`VideoEncoder::init`]; `None` when the requested tier was
+    /// honored. Intended for log warnings and UI toast notifications.
+    fn fallback_notice(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Platform-agnostic audio capture source (e.g. WASAPI loopback, WASAPI process loopback,

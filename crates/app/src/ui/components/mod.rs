@@ -15,13 +15,14 @@ pub use buttons::{
 };
 pub use controls::{
     cancel_hotkey_recording, dropdown_select, egui_key_to_hotkey_string, hotkey_badge,
-    hotkey_recorder, is_recording_hotkey, password_field, search_input, segmented_control,
-    sleek_slider, text_field, toggle_switch,
+    hotkey_recorder, is_recording_hotkey, number_field, number_field_f64, password_field,
+    search_input, segmented_control, sleek_slider, text_field, toggle_switch,
 };
 pub use icons::{icon_widget, paint_icon, Icon};
 pub use surfaces::{
     confirm_delete_modal, elevated_card, inset_card, overlay_pill, paint_image_outline,
     rename_clip_modal, settings_divider, settings_group, settings_row, status_dot,
+    storage_cap_modal, StorageCapChoice,
 };
 pub use timeline::{
     timeline_scrubber, TimelineDragMode, TimelineOutput, TimelineState, DEFAULT_MIN_TRIM_SPAN_SECS,

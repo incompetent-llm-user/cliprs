@@ -11,9 +11,9 @@ use chrono::Local;
 use cliprs_common::{AudioTrackInfo, AudioTrackKind, Result, VideoCodec};
 use cliprs_editor::{
     calculate_compression_plan, compress_for_target, decode_clip_audio_tracks,
-    extract_preview_frame_rgba, trim_clip, CompressOptions, CompressReport, CompressionPlan,
-    CompressionTarget, ContinuousVideoDecoder, DecodedAudioTracks, TrimOptions, TrimReport,
-    DISCORD_FREE_TARGET_MB, DISCORD_NITRO_BASIC_TARGET_MB,
+    extract_preview_frame_rgba, playback_support_for, trim_clip, CompressOptions, CompressReport,
+    CompressionPlan, CompressionTarget, ContinuousVideoDecoder, DecodedAudioTracks, TrimOptions,
+    TrimReport, DISCORD_FREE_TARGET_MB, DISCORD_NITRO_BASIC_TARGET_MB,
 };
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use egui::{
@@ -33,7 +33,8 @@ use crate::ui::theme::{
     BG_CANVAS, BG_CONTROL, BG_INPUT, BG_LETTERBOX, BG_SURFACE, BORDER_DIVIDER, BORDER_HOVER,
     BORDER_SUBTLE, CORNER_CARD, CORNER_CONTROL, CORNER_PANEL, CORNER_PILL, CORNER_SM, DESTRUCTIVE,
     DESTRUCTIVE_BORDER, OVERLAY_PILL_BG, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6,
-    STATUS_LIVE, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    STATUS_LIVE, STATUS_WARNING, STATUS_WARNING_BORDER, STATUS_WARNING_SOFT, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 /// Minimum allowed selection length on the trim timeline (seconds).
@@ -569,6 +570,9 @@ pub struct ClipEditor {
     preview_texture: Option<TextureHandle>,
     preview_timestamp_secs: f64,
     preview_error: Option<String>,
+    /// Persistent warning when the clip's codec cannot be decoded on this system
+    /// (e.g. HEVC without HEVC Video Extensions); shown as a banner over the viewport.
+    codec_warning: Option<String>,
     last_requested_ts: Option<f64>,
     last_request_id: u64,
     min_valid_request_id: u64,
@@ -592,6 +596,10 @@ pub struct ClipEditor {
     playback_stream: Option<ContinuousPlaybackWorker>,
     audio_preview: LiveAudioPreview,
     audio_decode_gen: u64,
+    /// `true` once a background decode of the open clip's audio tracks has been requested.
+    /// Decoding is lazy (started on first playback) so merely opening a clip in the editor
+    /// does not pin up to hundreds of MB of decoded PCM at idle.
+    audio_decode_requested: bool,
     audio_decode_tx: Sender<AudioDecodeResult>,
     audio_decode_rx: Receiver<AudioDecodeResult>,
     active_compress: Option<ActiveCompressJob>,
@@ -606,6 +614,7 @@ impl ClipEditor {
             preview_texture: None,
             preview_timestamp_secs: 0.0,
             preview_error: None,
+            codec_warning: None,
             last_requested_ts: None,
             last_request_id: 0,
             min_valid_request_id: 0,
@@ -629,6 +638,7 @@ impl ClipEditor {
             playback_stream: None,
             audio_preview: LiveAudioPreview::new(),
             audio_decode_gen: 0,
+            audio_decode_requested: false,
             audio_decode_tx,
             audio_decode_rx,
             active_compress: None,
@@ -693,13 +703,15 @@ impl ClipEditor {
         self.seek_to(secs, ctx, true);
     }
 
-    /// Load a clip from the library into the editor, decode its opening frame, and kick off
-    /// background multi-track audio decoding for live synchronized preview playback.
+    /// Load a clip from the library into the editor and decode its opening frame.
+    /// Audio tracks are decoded lazily on first playback (see
+    /// [`Self::ensure_audio_decode_started`]) to keep idle memory lean.
     pub fn open_clip(&mut self, clip: LibraryClip, ctx: &Context) {
         self.stop_playback();
         self.resume_playback_after_scrub = false;
         self.audio_preview.clear();
         self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
+        self.audio_decode_requested = false;
 
         let duration = clip.probe.duration_secs.max(0.0);
         self.tracks = clip
@@ -721,28 +733,84 @@ impl ClipEditor {
         self.pending_rename = None;
 
         let path = clip.metadata.path.clone();
-        let has_audio_tracks = !clip.probe.audio_tracks.is_empty();
+
+        // Warn up front when this system cannot decode the clip's codec (e.g. HEVC
+        // without HEVC Video Extensions) instead of failing later with a decode error.
+        let support = playback_support_for(&path, &clip.probe);
+        self.codec_warning = if support.can_decode {
+            None
+        } else {
+            tracing::warn!(
+                codec = %support.codec,
+                backend = support.decoder_backend.label(),
+                detail = %support.detail,
+                "clip codec is not decodable on this system"
+            );
+            Some(format!(
+                "{} playback unsupported ({}): {}",
+                support.codec.display_label(),
+                support.decoder_backend.label(),
+                support.detail
+            ))
+        };
+
         self.clip = Some(clip);
         self.min_valid_request_id = self.last_request_id.saturating_add(1);
         self.sync_audio_params();
         self.request_frame_at(path.clone(), 0.0, ctx);
+        // Audio tracks are decoded lazily on first playback (see
+        // `ensure_audio_decode_started`) so an opened-but-idle clip pins no decoded PCM.
+    }
 
-        if has_audio_tracks {
-            let gen = self.audio_decode_gen;
-            let tx = self.audio_decode_tx.clone();
-            let worker_ctx = ctx.clone();
-            let _ = thread::Builder::new()
-                .name("cliprs-audio-decode".to_string())
-                .spawn(move || {
-                    let result = decode_clip_audio_tracks(&path);
-                    let _ = tx.send(AudioDecodeResult {
-                        generation: gen,
-                        clip_path: path,
-                        result,
-                    });
-                    worker_ctx.request_repaint();
-                });
+    /// Lazily start the background decode of the open clip's audio tracks on first use.
+    ///
+    /// Decoding the full clip to `f32` PCM can pin ~115 MiB per track (48 kHz stereo,
+    /// 5-minute cap), so it is deliberately deferred until the user actually plays the clip
+    /// instead of running eagerly when the clip is opened.
+    fn ensure_audio_decode_started(&mut self, ctx: &Context) {
+        if self.audio_decode_requested {
+            return;
         }
+        let Some(path) = self.clip.as_ref().map(|c| c.metadata.path.clone()) else {
+            return;
+        };
+        let has_audio = self
+            .clip
+            .as_ref()
+            .is_some_and(|c| !c.probe.audio_tracks.is_empty());
+        if !has_audio {
+            return;
+        }
+        self.audio_decode_requested = true;
+
+        let gen = self.audio_decode_gen;
+        let tx = self.audio_decode_tx.clone();
+        let worker_ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("cliprs-audio-decode".to_string())
+            .spawn(move || {
+                let result = decode_clip_audio_tracks(&path);
+                let _ = tx.send(AudioDecodeResult {
+                    generation: gen,
+                    clip_path: path,
+                    result,
+                });
+                worker_ctx.request_repaint();
+            });
+    }
+
+    /// Release the decoded preview audio (hundreds of MB for long multi-track clips) while
+    /// keeping the clip open. The next playback re-decodes lazily via
+    /// [`Self::ensure_audio_decode_started`]. Called when the editor tab is left so idle
+    /// memory stays lean.
+    pub fn release_decoded_audio(&mut self) {
+        if !self.audio_decode_requested && !self.audio_preview.has_audio() {
+            return;
+        }
+        self.audio_preview.clear();
+        self.audio_decode_requested = false;
+        // Invalidate any in-flight decode so its result is discarded on arrival.
+        self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
     }
 
     /// Update the open clip's path and metadata in place after a safe on-disk rename without
@@ -779,10 +847,12 @@ impl ClipEditor {
         self.resume_playback_after_scrub = false;
         self.audio_preview.clear();
         self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
+        self.audio_decode_requested = false;
         self.clip = None;
         self.preview_texture = None;
         self.preview_timestamp_secs = 0.0;
         self.preview_error = None;
+        self.codec_warning = None;
         self.last_requested_ts = None;
         self.min_valid_request_id = self.last_request_id.saturating_add(1);
         self.playhead_secs = 0.0;
@@ -1169,6 +1239,9 @@ impl ClipEditor {
             }
             self.is_playing = true;
             self.last_play_tick = Some(Instant::now());
+            // Kick off the lazy audio decode on first playback; the result handler in
+            // `poll_background` starts audio seamlessly once decoding finishes.
+            self.ensure_audio_decode_started(ctx);
             self.sync_audio_params();
             self.audio_preview.seek_secs(self.playhead_secs);
             self.audio_preview.play();
@@ -1619,6 +1692,41 @@ impl ClipEditor {
             );
         }
 
+        // Persistent codec compatibility warning banner overlaid at the top of the stage
+        // when this system cannot decode the clip's codec.
+        if let Some(ref warning) = self.codec_warning {
+            let banner_rect = Rect::from_min_max(
+                stage_rect.min + Vec2::new(SPACE_3, SPACE_3),
+                Pos2::new(stage_rect.max.x - SPACE_3, stage_rect.min.y + 160.0),
+            );
+            let mut banner_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(banner_rect)
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            Frame::NONE
+                .fill(STATUS_WARNING_SOFT)
+                .stroke(Stroke::new(1.0, STATUS_WARNING_BORDER))
+                .corner_radius(CORNER_CONTROL)
+                .inner_margin(Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                .shadow(Shadow::NONE)
+                .show(&mut banner_ui, |ui| {
+                    ui.set_width((banner_rect.width() - SPACE_3 * 2.0).max(120.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        components::icon_widget(ui, Icon::AlertCircle, 15.0, STATUS_WARNING);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(warning.as_str())
+                                    .font(font_medium(12.0))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+        }
+
         let clicked_viewport = stage_resp.clicked_by(egui::PointerButton::Primary);
         let _ = stage_resp.on_hover_text("Click or press Space to play or pause");
         if clicked_viewport {
@@ -1789,6 +1897,7 @@ impl ClipEditor {
                     if should_resume && can_continue {
                         self.is_playing = true;
                         self.last_play_tick = Some(Instant::now());
+                        self.ensure_audio_decode_started(ctx);
                         self.sync_audio_params();
                         self.audio_preview.seek_secs(final_ts);
                         self.audio_preview.play();

@@ -88,6 +88,14 @@ pub fn is_game_process_alive(pid: u32, hwnd: isize) -> bool {
     }
 }
 
+/// Returns the current foreground window `HWND` as `isize` via a single cheap
+/// `GetForegroundWindow` call, or `None` when there is no foreground window. Pollers use
+/// this to skip expensive full window inspection while the foreground window is unchanged.
+pub fn foreground_window_id() -> Option<isize> {
+    let fg = unsafe { GetForegroundWindow() };
+    (!fg.is_invalid()).then_some(fg.0 as isize)
+}
+
 /// Detect the currently focused fullscreen, borderless-fullscreen, or allowlisted game
 /// window. Returns `None` if no qualifying game window is active (callers should fall back
 /// to the primary monitor).

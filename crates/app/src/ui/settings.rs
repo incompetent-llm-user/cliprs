@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, CaptureTarget, EncoderPreference, HotkeyConfig, NestripAuthMode,
-    NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset, ResolutionPreset,
-    StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
+    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
+    ResolutionPreset, StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -672,8 +672,28 @@ impl SettingsView {
             EncoderPreference::QuickSync,
             EncoderPreference::Software,
         ];
+        // GPU vendor gating (Windows): only offer a hardware vendor family when a
+        // matching GPU adapter is actually present (DXGI detection in cliprs-encoder),
+        // so NVENC/AMF/QuickSync are never offered for absent GPUs. Auto, Software,
+        // and the currently saved selection always remain visible.
+        let vendor_present = |pref: &EncoderPreference| -> bool {
+            #[cfg(target_os = "windows")]
+            {
+                cliprs_encoder::GpuVendorPresence::cached().is_preference_present(*pref)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = pref;
+                true
+            }
+        };
         let encoder_dropdown_options: Vec<(EncoderPreference, String)> = pref_options
             .into_iter()
+            .filter(|pref| {
+                matches!(pref, EncoderPreference::Auto | EncoderPreference::Software)
+                    || *pref == self.draft.encoder.preference
+                    || vendor_present(pref)
+            })
             .map(|pref| (pref, encoder_preference_label(pref, detected)))
             .collect();
         let selected_encoder_label =
@@ -810,13 +830,12 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Replay duration",
-                    Some("Seconds kept in RAM with 0 B/s disk writes"),
+                    Some("Seconds kept in RAM with 0 B/s disk writes (5–300)"),
                     |ui| {
-                        let _ = components::segmented_control(
+                        duration_input_control(
                             ui,
                             "settings_replay_duration",
                             &mut self.draft.buffer.duration_secs,
-                            &[(15, "15s"), (30, "30s"), (60, "60s"), (120, "120s")],
                         );
                     },
                 );
@@ -856,17 +875,12 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Output resolution",
-                    Some("GPU-scaled capture resolution"),
+                    Some("GPU-scaled capture resolution, or a Custom size"),
                     |ui| {
-                        let _ = components::segmented_control(
+                        resolution_input_control(
                             ui,
                             "settings_output_resolution",
                             &mut self.draft.capture.resolution,
-                            &[
-                                (ResolutionPreset::Source, "Source"),
-                                (ResolutionPreset::P1080, "1080p"),
-                                (ResolutionPreset::P720, "720p"),
-                            ],
                         );
                     },
                 );
@@ -876,14 +890,9 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Frame rate",
-                    Some("Target capture and encode framerate"),
+                    Some("Target capture and encode framerate (1–240)"),
                     |ui| {
-                        let _ = components::segmented_control(
-                            ui,
-                            "settings_frame_rate",
-                            &mut self.draft.capture.fps,
-                            &[(30, "30 fps"), (60, "60 fps")],
-                        );
+                        fps_input_control(ui, "settings_frame_rate", &mut self.draft.capture.fps);
                     },
                 );
                 components::settings_divider(ui);
@@ -893,7 +902,14 @@ impl SettingsView {
                     ui,
                     "Video bitrate",
                     Some(if self.draft.auto_compress {
-                        "Auto-compression uses 40% of this bitrate"
+                        match self.draft.auto_compress_options.mode {
+                            AutoCompressMode::Basic => {
+                                "Auto-compress (Basic) derives bitrate from the target file size"
+                            }
+                            AutoCompressMode::Advanced => {
+                                "Auto-compress (Advanced) overrides bitrate, codec, resolution & FPS"
+                            }
+                        }
                     } else {
                         "Target encoder bitrate"
                     }),
@@ -943,14 +959,16 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Keyframe interval",
-                    Some("IDR cadence for instant lossless trimming"),
+                    Some("How often full (IDR) keyframes are encoded"),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
                         let _ = components::segmented_control(
                             ui,
                             "settings_keyframe_interval",
                             &mut self.draft.encoder.keyframe_interval_secs,
                             &[(1, "1s"), (2, "2s")],
                         );
+                        help_hint(ui, "Keyframes (IDR frames) are complete pictures stored independently of other frames; everything between them is stored as deltas.\n\n• Shorter interval: more keyframes → instant seeking and frame-accurate lossless trimming at finer boundaries, but larger files.\n• Longer interval: fewer keyframes → smaller files, but seeking and lossless trims snap to coarser boundaries.\n\ncliprs saves and trims clips losslessly at keyframe boundaries, so this interval caps how precise a trim can be. 1–2s is recommended for screen recording.");
                     },
                 );
                 components::settings_divider(ui);
@@ -1139,12 +1157,17 @@ impl SettingsView {
             self.draft.hotkeys.open_library.as_str(),
         ]);
 
-        let reset_label = format!("Use {DEFAULT_SAVE_CLIP_HOTKEY} default");
+        let reset_label = "Reset";
         settings_group_with_action(
             ui,
             "Hotkeys",
             |ui| {
-                if components::ghost_button(ui, Some(Icon::RotateCcw), &reset_label).clicked() {
+                if components::ghost_button(ui, Some(Icon::RotateCcw), reset_label)
+                    .on_hover_text(format!(
+                        "Restore platform default bindings (Save clip: {DEFAULT_SAVE_CLIP_HOTKEY})"
+                    ))
+                    .clicked()
+                {
                     reset_defaults = true;
                 }
             },
@@ -1246,10 +1269,167 @@ impl SettingsView {
         components::settings_group(ui, "Storage", None, |ui| {
             let mut compressed = self.draft.clone();
             compressed.auto_compress = true;
-            let hint = format!("Save only the smaller clip (~{:.0} MB for {}s). Same resolution and FPS, less detail.", compressed.estimated_clip_mb(),compressed.buffer.duration_secs);
+            let hint = match compressed.auto_compress_options.mode {
+                AutoCompressMode::Basic => format!(
+                    "Encode clips to fit ~{:.0} MB (est. {:.0} MB for {}s at current settings)",
+                    compressed.auto_compress_options.target_size_mb,
+                    compressed.estimated_clip_mb(),
+                    compressed.buffer.duration_secs
+                ),
+                AutoCompressMode::Advanced => {
+                    let o = &compressed.auto_compress_options;
+                    let res_label = match o.resolution {
+                        ResolutionPreset::Source => "source resolution".to_string(),
+                        ResolutionPreset::P1080 => "1080p".to_string(),
+                        ResolutionPreset::P720 => "720p".to_string(),
+                        ResolutionPreset::Custom { width, height } => {
+                            format!("{width}×{height}")
+                        }
+                    };
+                    format!(
+                        "Encode at {} kbps · {} · {} · {} fps (est. {:.0} MB for {}s)",
+                        compressed.video_bitrate_kbps(),
+                        o.codec.display_label(),
+                        res_label,
+                        o.fps,
+                        compressed.estimated_clip_mb(),
+                        compressed.buffer.duration_secs
+                    )
+                }
+            };
             components::settings_row(ui, "Auto-compress clips", Some(&hint), |ui| {
                 let _ = components::toggle_switch(ui, &mut self.draft.auto_compress);
             });
+
+            if self.draft.auto_compress {
+                components::settings_divider(ui);
+                components::settings_row(
+                    ui,
+                    "Compression mode",
+                    Some("Basic targets a file size · Advanced sets full encoder options"),
+                    |ui| {
+                        let _ = components::segmented_control(
+                            ui,
+                            "settings_autocompress_mode",
+                            &mut self.draft.auto_compress_options.mode,
+                            &[
+                                (AutoCompressMode::Basic, "Basic"),
+                                (AutoCompressMode::Advanced, "Advanced"),
+                            ],
+                        );
+                    },
+                );
+                components::settings_divider(ui);
+
+                match self.draft.auto_compress_options.mode {
+                    AutoCompressMode::Basic => {
+                        components::settings_row(
+                            ui,
+                            "Target file size",
+                            Some("Clips are encoded to fit within this size (1–10240 MB)"),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                ui.label(
+                                    RichText::new("MB")
+                                        .font(font_regular(12.0))
+                                        .color(TEXT_MUTED),
+                                );
+                                components::number_field_f64(
+                                    ui,
+                                    "settings_autocompress_target_mb",
+                                    &mut self.draft.auto_compress_options.target_size_mb,
+                                    1.0..=10_240.0,
+                                    72.0,
+                                );
+                            },
+                        );
+                    }
+                    AutoCompressMode::Advanced => {
+                        components::settings_row(
+                            ui,
+                            "Codec",
+                            Some("Encoder used for compressed clips"),
+                            |ui| {
+                                let _ = components::segmented_control(
+                                    ui,
+                                    "settings_autocompress_codec",
+                                    &mut self.draft.auto_compress_options.codec,
+                                    &[
+                                        (VideoCodec::H264, "H.264"),
+                                        (VideoCodec::Hevc, "HEVC"),
+                                        (VideoCodec::Av1, "AV1 (WebM)"),
+                                    ],
+                                );
+                            },
+                        );
+                        components::settings_divider(ui);
+
+                        components::settings_row(
+                            ui,
+                            "Video bitrate",
+                            Some("Target bitrate for compressed clips (500–150000 kbps)"),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                ui.label(
+                                    RichText::new("kbps")
+                                        .font(font_regular(12.0))
+                                        .color(TEXT_MUTED),
+                                );
+                                components::number_field(
+                                    ui,
+                                    "settings_autocompress_bitrate",
+                                    &mut self.draft.auto_compress_options.bitrate_kbps,
+                                    500..=150_000,
+                                    72.0,
+                                );
+                                let mut slider_val =
+                                    ((self.draft.auto_compress_options.bitrate_kbps / 1000) as f32)
+                                        .clamp(2.0, 60.0);
+                                if components::sleek_slider(
+                                    ui,
+                                    "settings_autocompress_bitrate_slider",
+                                    &mut slider_val,
+                                    2.0..=60.0,
+                                    SLIDER_WIDTH,
+                                )
+                                .changed()
+                                {
+                                    self.draft.auto_compress_options.bitrate_kbps =
+                                        (slider_val.round() as u32).clamp(2, 60) * 1000;
+                                }
+                            },
+                        );
+                        components::settings_divider(ui);
+
+                        components::settings_row(
+                            ui,
+                            "Resolution",
+                            Some("Scaling applied to compressed clips"),
+                            |ui| {
+                                resolution_input_control(
+                                    ui,
+                                    "settings_autocompress_resolution",
+                                    &mut self.draft.auto_compress_options.resolution,
+                                );
+                            },
+                        );
+                        components::settings_divider(ui);
+
+                        components::settings_row(
+                            ui,
+                            "Frame rate",
+                            Some("Framerate for compressed clips (1–240)"),
+                            |ui| {
+                                fps_input_control(
+                                    ui,
+                                    "settings_autocompress_fps",
+                                    &mut self.draft.auto_compress_options.fps,
+                                );
+                            },
+                        );
+                    }
+                }
+            }
             components::settings_divider(ui);
             components::settings_row(
                 ui,
@@ -2163,6 +2343,116 @@ fn render_hotkey_settings_row(
     changed
 }
 
+/// Small muted info icon with a multi-line hover tooltip for contextual setting help.
+fn help_hint(ui: &mut Ui, tooltip: &str) -> egui::Response {
+    components::icon_widget(ui, Icon::Info, 14.0, TEXT_MUTED).on_hover_text(tooltip)
+}
+
+/// Replay duration input: precision slider + editable numeric field (`5..=300` seconds).
+///
+/// Rendered into a right-aligned [`settings_row`] control column; the slider handles coarse
+/// adjustment while the field accepts any exact value in the valid range.
+fn duration_input_control(ui: &mut Ui, id_salt: &str, secs: &mut u32) {
+    ui.spacing_mut().item_spacing.x = SPACE_2;
+    ui.label(
+        RichText::new("s")
+            .font(font_regular(12.0))
+            .color(TEXT_MUTED),
+    );
+    components::number_field(ui, (id_salt, "field"), secs, 5..=300, 56.0);
+    let mut slider_val = (*secs as f32).clamp(5.0, 300.0);
+    if components::sleek_slider(
+        ui,
+        (id_salt, "slider"),
+        &mut slider_val,
+        5.0..=300.0,
+        SLIDER_WIDTH,
+    )
+    .changed()
+    {
+        *secs = (slider_val.round() as u32).clamp(5, 300);
+    }
+}
+
+/// Frame rate input: precision slider + editable numeric field (`1..=240` fps).
+fn fps_input_control(ui: &mut Ui, id_salt: &str, fps: &mut u32) {
+    ui.spacing_mut().item_spacing.x = SPACE_2;
+    ui.label(
+        RichText::new("fps")
+            .font(font_regular(12.0))
+            .color(TEXT_MUTED),
+    );
+    components::number_field(ui, (id_salt, "field"), fps, 1..=240, 56.0);
+    let mut slider_val = (*fps as f32).clamp(1.0, 240.0);
+    if components::sleek_slider(
+        ui,
+        (id_salt, "slider"),
+        &mut slider_val,
+        1.0..=240.0,
+        SLIDER_WIDTH,
+    )
+    .changed()
+    {
+        *fps = (slider_val.round() as u32).clamp(1, 240);
+    }
+}
+
+/// Resolution input: preset dropdown (Source / 1080p / 720p / Custom) plus editable
+/// width × height fields whenever `Custom` is selected.
+///
+/// The Custom dropdown entry always carries the current custom dimensions so the popup
+/// checkmark stays in sync while the fields are edited.
+fn resolution_input_control(ui: &mut Ui, id_salt: &str, resolution: &mut ResolutionPreset) {
+    ui.spacing_mut().item_spacing.x = SPACE_2;
+    let (custom_w, custom_h) = match *resolution {
+        ResolutionPreset::Custom { width, height } => (width, height),
+        _ => (1920, 1080),
+    };
+    let options = [
+        (ResolutionPreset::Source, "Source".to_string()),
+        (ResolutionPreset::P1080, "1080p".to_string()),
+        (ResolutionPreset::P720, "720p".to_string()),
+        (
+            ResolutionPreset::Custom {
+                width: custom_w,
+                height: custom_h,
+            },
+            "Custom".to_string(),
+        ),
+    ];
+    let selected_label = match *resolution {
+        ResolutionPreset::Source => "Source",
+        ResolutionPreset::P1080 => "1080p",
+        ResolutionPreset::P720 => "720p",
+        ResolutionPreset::Custom { .. } => "Custom",
+    };
+    let _ = components::dropdown_select(
+        ui,
+        (id_salt, "dropdown"),
+        resolution,
+        selected_label,
+        &options,
+        118.0,
+    );
+
+    if let ResolutionPreset::Custom { width, height } = *resolution {
+        let mut w = width;
+        let mut h = height;
+        // Right-to-left column: dropdown sits rightmost; fields extend to its left as W × H.
+        components::number_field(ui, (id_salt, "height"), &mut h, 64..=4320, 52.0);
+        ui.label(
+            RichText::new("×")
+                .font(font_regular(12.0))
+                .color(TEXT_MUTED),
+        );
+        components::number_field(ui, (id_salt, "width"), &mut w, 64..=7680, 52.0);
+        *resolution = ResolutionPreset::Custom {
+            width: w,
+            height: h,
+        };
+    }
+}
+
 fn format_mb_compact(mb: f64) -> String {
     if mb >= 1000.0 {
         format!("{:.2} GB", mb / 1000.0)
@@ -2200,7 +2490,17 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                 render_estimate_metric(ui, "10 clips", &ten_val, TEXT_SECONDARY);
                 render_estimate_metric(ui, "Buffer RAM", &ram_val, ram_color);
                 if cfg.auto_compress {
-                    render_mono_code_pill(ui, "40% auto-compress");
+                    let label = match cfg.auto_compress_options.mode {
+                        AutoCompressMode::Basic => format!(
+                            "auto-compress · ~{} MB target",
+                            format_mb_compact(cfg.auto_compress_options.target_size_mb)
+                        ),
+                        AutoCompressMode::Advanced => format!(
+                            "auto-compress · {} kbps",
+                            cfg.video_bitrate_kbps()
+                        ),
+                    };
+                    render_mono_code_pill(ui, &label);
                 }
             });
         });
@@ -2576,6 +2876,7 @@ pub fn validate_settings_draft(config: &AppConfig) -> std::result::Result<(), St
 /// or `output_dir` restart the pipeline so the new settings take effect immediately.
 pub fn needs_pipeline_restart(old: &AppConfig, new: &AppConfig) -> bool {
     old.auto_compress != new.auto_compress
+        || old.auto_compress_options != new.auto_compress_options
         || old.clip_everything != new.clip_everything
         || old.capture != new.capture
         || old.encoder != new.encoder
@@ -2656,8 +2957,17 @@ mod tests {
         let mut storage = base.clone();
         storage.auto_compress = true;
         assert!(needs_pipeline_restart(&base, &storage));
-        assert_eq!(storage.video_bitrate_kbps(), 4000);
-        assert!(storage.estimated_clip_mb() < base.estimated_clip_mb() * 0.5);
+        // Basic mode (default 25 MB target over 30s) derives bitrate from the target size.
+        let expected_total_kbps = (25.0 * 8000.0 / 30.0) as u32;
+        let expected_video_kbps =
+            expected_total_kbps.saturating_sub(storage.active_audio_bitrate_kbps());
+        assert_eq!(storage.video_bitrate_kbps(), expected_video_kbps);
+        assert!(storage.estimated_clip_mb() < base.estimated_clip_mb());
+
+        // Changing only the auto-compress options also requires a pipeline restart.
+        let mut options_changed = base.clone();
+        options_changed.auto_compress_options.target_size_mb = 50.0;
+        assert!(needs_pipeline_restart(&base, &options_changed));
 
         let mut encoder_changed = base.clone();
         encoder_changed.encoder.bitrate_kbps = 16_000;
@@ -2952,7 +3262,7 @@ mod tests {
                     let _ = view.show(ui, &cfg, &config_path, &status);
                 });
         });
-        let reset_label = format!("Use {DEFAULT_SAVE_CLIP_HOTKEY} default");
+        let reset_label = "Reset";
         let mut toggle_rec_rect = Rect::NOTHING;
         for clipped in &probe_out.shapes {
             if let egui::Shape::Text(text_shape) = &clipped.shape {
@@ -3035,7 +3345,7 @@ mod tests {
             "duplicate hotkey must not emit ApplyHotkeys"
         );
 
-        // 4. Clicking "Use <default> default" IMMEDIATELY emits ApplyHotkeys with platform default.
+        // 4. Clicking "Reset" IMMEDIATELY emits ApplyHotkeys with platform default.
         let reset_actions = click_at(&ctx, &mut view, &cfg, reset_btn_rect.center());
         let reset_applied = reset_actions.iter().find_map(|a| match a {
             SettingsAction::ApplyHotkeys(hk) => Some(hk.clone()),
