@@ -2,7 +2,8 @@
 //!
 //! - On Windows (`#[cfg(target_os = "windows")]`): native Media Foundation `IMFSourceReader`
 //!   seeking to `MFVideoFormat_RGB32` with BGRX -> RGBA conversion and `image` scaling/PNG
-//!   encoding (zero FFmpeg dependency).
+//!   encoding. When MF has no decoder for the clip's codec, extraction falls back to the
+//!   FFmpeg CLI single-frame path below.
 //! - On macOS/Linux: single-frame `ffmpeg` seek decode piped into `image` RGBA/PNG.
 
 use std::fs::{self, File};
@@ -14,6 +15,8 @@ use cliprs_common::{ClipError, Result};
 use image::{ImageFormat, RgbaImage};
 
 use crate::demux::probe_clip;
+#[cfg(target_os = "windows")]
+use crate::demux::ClipProbe;
 
 /// Decoded RGBA8 preview frame ready to upload directly into an `egui::ColorImage` texture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +101,9 @@ pub fn extract_preview_frame_rgba(
 
     // Clamp seek timestamp slightly before EOF using our fast pure-Rust prober so seeking
     // at or past the end of a clip lands cleanly on a valid frame.
-    let seek_secs = match probe_clip(video_path) {
-        Ok(probe) if probe.duration_secs > 0.0 => {
+    let probe = probe_clip(video_path).ok();
+    let seek_secs = match probe.as_ref() {
+        Some(probe) if probe.duration_secs > 0.0 => {
             let max_seek = (probe.duration_secs - 0.05).max(0.0);
             timestamp_secs.min(max_seek)
         }
@@ -111,13 +115,19 @@ pub fn extract_preview_frame_rgba(
         if crate::webm_probe::is_webm_path(video_path) {
             extract_preview_ffmpeg(video_path, seek_secs, max_width)
         } else {
-            extract_preview_windows_mf(video_path, seek_secs, max_width)
+            extract_preview_windows_mf_with_fallback(
+                video_path,
+                seek_secs,
+                max_width,
+                probe.as_ref(),
+            )
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         extract_preview_ffmpeg(video_path, seek_secs, max_width)
+            .map_err(|err| crate::codec_support::explain_decode_error(video_path, err))
     }
 }
 
@@ -189,6 +199,60 @@ pub(crate) fn bgrx_to_rgba_top_down(
 // ============================================================================
 // Windows Native Media Foundation Frame Extractor (Zero FFmpeg)
 // ============================================================================
+
+/// Decode a single Windows MP4 frame, retrying through the FFmpeg sidecar when
+/// Media Foundation has no decoder for the clip's codec.
+#[cfg(target_os = "windows")]
+fn extract_preview_windows_mf_with_fallback(
+    video_path: &Path,
+    timestamp_secs: f64,
+    max_width: u32,
+    probe: Option<&ClipProbe>,
+) -> Result<PreviewFrame> {
+    match extract_preview_windows_mf(video_path, timestamp_secs, max_width) {
+        Ok(frame) => Ok(frame),
+        Err(mf_error) => {
+            let Some(probe) = probe else {
+                return Err(crate::codec_support::explain_decode_error(
+                    video_path, mf_error,
+                ));
+            };
+
+            let support = crate::codec_support::playback_support_for(video_path, probe);
+            let ffmpeg = cliprs_common::locate_ffmpeg();
+            if crate::codec_support::should_fallback_to_ffmpeg(
+                &mf_error,
+                Some(&support),
+                ffmpeg.as_ref(),
+            ) {
+                let ffmpeg = ffmpeg.as_ref().expect("fallback requires ffmpeg");
+                tracing::info!(
+                    target: "cliprs::media",
+                    backend = "ffmpeg-sidecar",
+                    codec = %probe.video_codec,
+                    ffmpeg = %ffmpeg.path.display(),
+                    ffmpeg_source = ffmpeg.source.label(),
+                    mf_error = %mf_error,
+                    "thumbnail decode backend selected (Media Foundation could not decode)"
+                );
+                extract_preview_ffmpeg(video_path, timestamp_secs, max_width).map_err(
+                    |ffmpeg_error| {
+                        crate::codec_support::ffmpeg_fallback_failure(
+                            probe.video_codec,
+                            &mf_error,
+                            ffmpeg,
+                            &ffmpeg_error,
+                        )
+                    },
+                )
+            } else {
+                Err(crate::codec_support::explain_decode_error_with_probe(
+                    video_path, probe, mf_error,
+                ))
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn extract_preview_windows_mf(

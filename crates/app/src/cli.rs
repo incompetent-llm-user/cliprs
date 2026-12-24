@@ -10,7 +10,8 @@ use cliprs_audio::enumerate_audio_devices;
 use cliprs_capture::{detect_active_game, enumerate_displays};
 use cliprs_common::{AppConfig, CaptureTarget, ClipError, ResolutionPreset, Result, VideoCodec};
 use cliprs_editor::{
-    compress_for_target, trim_clip, CompressOptions, TrimOptions, DISCORD_FREE_TARGET_MB,
+    compress_for_target, media_decode_report, trim_clip, CompressOptions, TrimOptions,
+    DISCORD_FREE_TARGET_MB,
 };
 use cliprs_encoder::available_encoders;
 
@@ -651,6 +652,11 @@ fn run_info(config: &AppConfig, config_path: &std::path::Path) {
                 );
             }
         }
+    }
+
+    println!("\nMedia Decode Backends:");
+    for line in media_decode_report().summary_lines() {
+        println!("  {line}");
     }
 
     #[cfg(target_os = "windows")]

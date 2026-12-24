@@ -49,9 +49,64 @@ const UNIX_FFMPEG_FALLBACKS: &[&str] = &[];
 #[cfg(windows)]
 const UNIX_FFPROBE_FALLBACKS: &[&str] = &[];
 
+/// Where a located media executable came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinarySource {
+    /// Explicit `CLIPRS_FFMPEG` / `CLIPRS_FFPROBE` environment override.
+    EnvOverride,
+    /// Sibling of the running executable (the bundled-sidecar location).
+    BundledSibling,
+    /// A directory listed on `PATH`.
+    Path,
+    /// A well-known Unix/macOS package-manager install location.
+    WellKnown,
+}
+
+impl BinarySource {
+    /// Human-readable label for logs, `cliprs info`, and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "environment override",
+            Self::BundledSibling => "bundled sidecar (next to cliprs executable)",
+            Self::Path => "system PATH",
+            Self::WellKnown => "well-known install location",
+        }
+    }
+
+    /// `true` when the binary ships next to the cliprs executable.
+    pub fn is_bundled(self) -> bool {
+        matches!(self, Self::BundledSibling)
+    }
+}
+
+/// A located `ffmpeg` executable and the search step that found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegBinary {
+    /// Absolute or PATH-relative path to the executable.
+    pub path: PathBuf,
+    /// Discovery source; `BundledSibling` means cliprs shipped it alongside the app.
+    pub source: BinarySource,
+}
+
+impl FfmpegBinary {
+    /// `true` when this binary lives next to the cliprs executable.
+    pub fn is_bundled(&self) -> bool {
+        self.source.is_bundled()
+    }
+}
+
 /// Locate an executable `ffmpeg` binary using `CLIPRS_FFMPEG`, app-bundle sibling lookup,
 /// `PATH`, and well-known Unix/macOS package-manager directories.
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    locate_ffmpeg().map(|found| found.path)
+}
+
+/// Locate `ffmpeg` and report which discovery step found it.
+///
+/// The sibling lookup is the bundled-sidecar contract: an installer can place
+/// `ffmpeg.exe` next to `cliprs.exe` (or `ffmpeg` in `Cliprs.app/Contents/MacOS/`)
+/// and every cliprs subsystem resolves it without reading `PATH`.
+pub fn locate_ffmpeg() -> Option<FfmpegBinary> {
     let bin_name = if cfg!(windows) {
         "ffmpeg.exe"
     } else {
@@ -61,13 +116,14 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
 
-    find_binary_in(
+    locate_binary_in(
         env::var_os("CLIPRS_FFMPEG"),
         exe_dir.as_deref(),
         env::var_os("PATH"),
         bin_name,
         UNIX_FFMPEG_FALLBACKS,
     )
+    .map(|(path, source)| FfmpegBinary { path, source })
 }
 
 /// Locate an executable `ffprobe` binary using `CLIPRS_FFPROBE`, app-bundle sibling lookup,
@@ -98,13 +154,24 @@ fn find_binary_in(
     bin_name: &str,
     fallback_paths: &[&str],
 ) -> Option<PathBuf> {
+    locate_binary_in(env_override, exe_dir, path_var, bin_name, fallback_paths)
+        .map(|(path, _)| path)
+}
+
+fn locate_binary_in(
+    env_override: Option<OsString>,
+    exe_dir: Option<&Path>,
+    path_var: Option<OsString>,
+    bin_name: &str,
+    fallback_paths: &[&str],
+) -> Option<(PathBuf, BinarySource)> {
     // 1. Explicit environment override (`CLIPRS_FFMPEG` / `CLIPRS_FFPROBE`).
     if let Some(raw) = env_override {
         let is_blank = raw.is_empty() || raw.to_string_lossy().trim().is_empty();
         if !is_blank {
             let candidate = PathBuf::from(&raw);
             if is_executable_file(&candidate) {
-                return Some(candidate);
+                return Some((candidate, BinarySource::EnvOverride));
             }
         }
     }
@@ -113,7 +180,7 @@ fn find_binary_in(
     if let Some(dir) = exe_dir {
         let sibling = dir.join(bin_name);
         if is_executable_file(&sibling) {
-            return Some(sibling);
+            return Some((sibling, BinarySource::BundledSibling));
         }
     }
 
@@ -125,7 +192,7 @@ fn find_binary_in(
             }
             let candidate = dir.join(bin_name);
             if is_executable_file(&candidate) {
-                return Some(candidate);
+                return Some((candidate, BinarySource::Path));
             }
         }
     }
@@ -134,7 +201,7 @@ fn find_binary_in(
     for fallback in fallback_paths {
         let candidate = Path::new(fallback);
         if is_executable_file(candidate) {
-            return Some(candidate.to_path_buf());
+            return Some((candidate.to_path_buf(), BinarySource::WellKnown));
         }
     }
 
@@ -278,5 +345,72 @@ mod tests {
     fn public_find_helpers_never_panic() {
         let _ = find_ffmpeg();
         let _ = find_ffprobe();
+        let _ = locate_ffmpeg();
+    }
+
+    #[test]
+    fn locate_binary_in_reports_discovery_source() {
+        let env_dir = tempdir().expect("env tempdir");
+        let exe_dir = tempdir().expect("exe tempdir");
+        let path_dir = tempdir().expect("path tempdir");
+        let fallback_dir = tempdir().expect("fallback tempdir");
+
+        let env_bin = create_test_binary(env_dir.path(), "ffmpeg", true);
+        let sibling_bin = create_test_binary(exe_dir.path(), "ffmpeg", true);
+        let path_bin = create_test_binary(path_dir.path(), "ffmpeg", true);
+        let fallback_bin = create_test_binary(fallback_dir.path(), "ffmpeg", true);
+        let fallback_str = fallback_bin.to_string_lossy().into_owned();
+        let fallbacks = [fallback_str.as_str()];
+        let path_var = env::join_paths([path_dir.path()]).expect("join PATH");
+
+        let found = locate_binary_in(
+            Some(env_bin.clone().into_os_string()),
+            Some(exe_dir.path()),
+            Some(path_var.clone()),
+            "ffmpeg",
+            &fallbacks,
+        );
+        assert_eq!(found, Some((env_bin, BinarySource::EnvOverride)));
+
+        let found = locate_binary_in(
+            Some(OsString::from("")),
+            Some(exe_dir.path()),
+            Some(path_var.clone()),
+            "ffmpeg",
+            &fallbacks,
+        );
+        assert_eq!(found, Some((sibling_bin, BinarySource::BundledSibling)));
+
+        let empty_exe_dir = tempdir().expect("empty exe tempdir");
+        let found = locate_binary_in(
+            None,
+            Some(empty_exe_dir.path()),
+            Some(path_var),
+            "ffmpeg",
+            &fallbacks,
+        );
+        assert_eq!(found, Some((path_bin, BinarySource::Path)));
+
+        let minimal_path = env::join_paths([empty_exe_dir.path()]).expect("join minimal PATH");
+        let found = locate_binary_in(
+            None,
+            Some(empty_exe_dir.path()),
+            Some(minimal_path),
+            "ffmpeg",
+            &fallbacks,
+        );
+        assert_eq!(found, Some((fallback_bin, BinarySource::WellKnown)));
+
+        let found = locate_binary_in(None, Some(empty_exe_dir.path()), None, "ffmpeg", &[]);
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn binary_source_labels_and_bundled_flag() {
+        assert!(BinarySource::BundledSibling.is_bundled());
+        assert!(!BinarySource::Path.is_bundled());
+        assert!(!BinarySource::EnvOverride.is_bundled());
+        assert!(!BinarySource::WellKnown.is_bundled());
+        assert!(BinarySource::BundledSibling.label().contains("bundled"));
     }
 }

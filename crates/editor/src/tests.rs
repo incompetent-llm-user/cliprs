@@ -1246,6 +1246,59 @@ fn public_types_are_send_and_sync() {
     assert_send_sync::<crate::PreviewFrame>();
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn hevc_sample_uses_available_decode_backend_for_playback_and_thumbnail() {
+    let Some(sample) = std::env::var_os("CLIPRS_HEVC_SAMPLE") else {
+        return;
+    };
+    let sample = PathBuf::from(sample);
+    if !sample.exists() {
+        return;
+    }
+
+    let probe = probe_clip(&sample).expect("probe HEVC sample");
+    assert_eq!(probe.video_codec, VideoCodec::Hevc);
+
+    let mut decoder = match crate::playback::ContinuousVideoDecoder::open(&sample, 0.0, 320, 15.0) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            assert!(
+                cliprs_common::locate_ffmpeg().is_none(),
+                "ffmpeg is available but HEVC playback open failed: {err}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("HEVC") || message.contains("decoder"),
+                "expected actionable codec error, got: {message}"
+            );
+            assert!(
+                message.contains("ffmpeg") || message.contains("Install"),
+                "expected install/bundle guidance, got: {message}"
+            );
+            return;
+        }
+    };
+
+    let frame = decoder
+        .next_frame()
+        .expect("decode first HEVC frame")
+        .expect("first HEVC frame");
+    assert!(frame.frame.width > 0 && frame.frame.height > 0);
+    assert!(!frame.frame.rgba.is_empty());
+
+    let preview = extract_preview_frame_rgba(&sample, 0.0, 320).expect("HEVC thumbnail frame");
+    assert!(preview.width > 0 && preview.width <= 320);
+    assert!(!preview.rgba.is_empty());
+
+    let audio =
+        crate::playback::decode_clip_audio_tracks(&sample).expect("HEVC sample audio decode");
+    if !probe.audio_tracks.is_empty() {
+        assert!(audio.track_count() > 0);
+        assert!(audio.duration_secs() > 0.0);
+    }
+}
+
 #[test]
 fn real_compress_with_trim_range_and_selective_audio() {
     if !tool_available("ffmpeg") || !tool_available("ffprobe") {

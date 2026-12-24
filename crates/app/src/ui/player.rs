@@ -1661,7 +1661,11 @@ impl ClipEditor {
             painter.text(
                 Pos2::new(center.x, center.y + 30.0),
                 Align2::CENTER_CENTER,
-                err,
+                if self.codec_warning.is_some() {
+                    "See the codec warning above for next steps."
+                } else {
+                    err.as_str()
+                },
                 font_regular(11.5),
                 TEXT_MUTED,
             );

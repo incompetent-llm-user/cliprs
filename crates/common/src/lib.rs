@@ -15,7 +15,9 @@ pub use config::{
     StorageEstimate, DEFAULT_NESTRIP_REDIRECT_PORT,
 };
 pub use error::{ClipError, Result};
-pub use ffmpeg::{find_ffmpeg, find_ffprobe, force_english_locale};
+pub use ffmpeg::{
+    find_ffmpeg, find_ffprobe, force_english_locale, locate_ffmpeg, BinarySource, FfmpegBinary,
+};
 pub use frame::{CaptureTarget, CapturedFrame, FramePayload};
 #[cfg(target_os = "windows")]
 pub use frame::{D3D11DeviceHandle, D3D11TextureHandle};

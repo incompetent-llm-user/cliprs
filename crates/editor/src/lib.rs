@@ -26,7 +26,9 @@ mod tests;
 pub use cliprs_common::{AudioTrackInfo, ClipError, ClipMetadata, Result, VideoCodec};
 
 pub use codec_support::{
-    check_clip_playback_compatibility, playback_support_for, CodecPlaybackSupport, DecoderBackend,
+    check_clip_playback_compatibility, explain_decode_error, explain_decode_error_with_probe,
+    media_decode_report, playback_support_for, CodecPlaybackSupport, DecoderBackend,
+    MediaDecodeReport,
 };
 pub use compress::{
     calculate_compression_plan, compress_for_target, CompressOptions, CompressReport,

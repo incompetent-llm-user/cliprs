@@ -20,7 +20,7 @@ use cliprs_common::{
     AppConfig, AudioConfig, AudioTrackKind, CaptureTarget, ClipError, HotkeyConfig,
     NestripAuthMode, NestripConfig, OverlayPosition, Result,
 };
-use cliprs_editor::{compress_for_target, CompressOptions, CompressReport};
+use cliprs_editor::{compress_for_target, media_decode_report, CompressOptions, CompressReport};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use egui::{
     Align, Align2, Area, Context, Event, Frame, IconData, Id, Key, Layout, Margin, Order, Pos2,
@@ -194,6 +194,8 @@ struct BgDispatchContext {
 
 /// Launch the native `eframe` / `egui` `cliprs` desktop application.
 pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
+    log_media_decode_backends();
+
     // Persist initial default config on first run so users can inspect or edit config.toml.
     if !config_path.exists() {
         if let Err(err) = config.save(&config_path) {
@@ -287,6 +289,49 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
                     crate::logging::log_file_path().display()
                 )))
             }
+        }
+    }
+}
+
+/// Log the system-wide decode backend preflight once at GUI startup.
+///
+/// Answers "why can't cliprs play this HEVC/AV1 clip?" directly from `cliprs.log`:
+/// which ffmpeg (if any) was discovered and whether Media Foundation exposes a
+/// decoder for each codec cliprs records.
+fn log_media_decode_backends() {
+    let report = media_decode_report();
+    tracing::info!(
+        target: "cliprs::media",
+        ffmpeg = report
+            .ffmpeg
+            .as_ref()
+            .map(|bin| bin.path.display().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        ffmpeg_source = report
+            .ffmpeg
+            .as_ref()
+            .map(|bin| bin.source.label())
+            .unwrap_or("none"),
+        all_codecs_decodable = report.all_codecs_decodable(),
+        "media decode backend preflight"
+    );
+
+    for support in &report.codecs {
+        if support.can_decode {
+            tracing::info!(
+                target: "cliprs::media",
+                codec = %support.codec,
+                backend = support.decoder_backend.label(),
+                "clip codec is decodable on this system"
+            );
+        } else {
+            tracing::warn!(
+                target: "cliprs::media",
+                codec = %support.codec,
+                backend = support.decoder_backend.label(),
+                detail = %support.detail,
+                "clip codec is NOT decodable on this system"
+            );
         }
     }
 }

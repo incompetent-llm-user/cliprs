@@ -6,18 +6,28 @@
 //!   - On Windows (`#[cfg(target_os = "windows")]`): persistent Media Foundation
 //!     `IMFSourceReader` (`MFVideoFormat_RGB32`) seeking once via `SetCurrentPosition` and
 //!     streaming sequential frames with RAII `Lock2DGuard` and target-FPS decimation.
+//!     When MF has no decoder for the codec (`0xC00D5212` / `0xC00D36B4`) and an
+//!     FFmpeg sidecar/PATH binary is available, decoding falls back to the persistent
+//!     FFmpeg CLI decoder below.
 //!   - On macOS/Linux (`#[cfg(not(target_os = "windows"))]`) : persistent `ffmpeg` process
 //!     streaming tightly packed RGBA8 frames over stdout with a background stderr drainer
 //!     and deterministic `kill()`/`wait()` cleanup on `Drop`.
 //! - [`decode_clip_audio_tracks`] & [`AudioPreviewMixer`]: decodes every audio track in an
 //!   `.mp4` clip to bounded 48 kHz stereo `f32` PCM (native Media Foundation on Windows,
-//!   `ffmpeg` on macOS/Linux) and mixes unmuted tracks at live slider gains with transparent
-//!   soft clipping, zero allocations, instant timestamp seek, and seamless trim-loop wrap.
+//!   `ffmpeg` on macOS/Linux and as a Windows fallback when MF audio decode fails) and mixes
+//!   unmuted tracks at live slider gains with transparent soft clipping, zero allocations,
+//!   instant timestamp seek, and seamless trim-loop wrap.
 
 use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
+use cliprs_common::FfmpegBinary;
 use cliprs_common::{ClipError, Result};
 
+#[cfg(target_os = "windows")]
+use crate::demux::ClipProbe;
 use crate::demux::{parse_mp4, probe_clip};
 use crate::thumbnail::PreviewFrame;
 
@@ -66,11 +76,85 @@ enum VideoDecoderInner {
     Ffmpeg(ffmpeg_impl::FfmpegVideoDecoder),
 }
 
+/// Inputs needed to retry a Media Foundation decode through FFmpeg after a
+/// missing-decoder (`MF_E_TOPO_CODEC_NOT_FOUND`) failure.
+#[cfg(target_os = "windows")]
+struct FfmpegFallbackPlan {
+    path: PathBuf,
+    probe: ClipProbe,
+    start_secs: f64,
+    max_width: u32,
+    effective_fps: f64,
+}
+
 pub struct ContinuousVideoDecoder {
     #[cfg(target_os = "windows")]
     inner: VideoDecoderInner,
+    /// Retry context while `inner` is Media Foundation; `None` once FFmpeg is active.
+    #[cfg(target_os = "windows")]
+    ffmpeg_fallback: Option<FfmpegFallbackPlan>,
+    /// Number of frames emitted by the active Media Foundation decoder.
+    #[cfg(target_os = "windows")]
+    mf_frames_emitted: u64,
     #[cfg(not(target_os = "windows"))]
     inner: ffmpeg_impl::FfmpegVideoDecoder,
+}
+
+/// Log the selected FFmpeg backend at info level, including its discovery source.
+#[cfg(target_os = "windows")]
+fn log_ffmpeg_backend(
+    codec: cliprs_common::VideoCodec,
+    ffmpeg: Option<&FfmpegBinary>,
+    reason: &'static str,
+) {
+    if let Some(ffmpeg) = ffmpeg {
+        tracing::info!(
+            target: "cliprs::media",
+            backend = "ffmpeg-sidecar",
+            codec = %codec,
+            ffmpeg = %ffmpeg.path.display(),
+            ffmpeg_source = ffmpeg.source.label(),
+            reason,
+            "video decode backend selected"
+        );
+    }
+}
+
+/// Open the existing persistent FFmpeg CLI decoder as a fallback for `plan`.
+#[cfg(target_os = "windows")]
+fn open_ffmpeg_fallback(
+    plan: &FfmpegFallbackPlan,
+    ffmpeg: &FfmpegBinary,
+    mf_error: &ClipError,
+) -> Result<ffmpeg_impl::FfmpegVideoDecoder> {
+    let (out_width, out_height) =
+        compute_preview_dimensions(plan.probe.width, plan.probe.height, plan.max_width)?;
+    let decoder = ffmpeg_impl::FfmpegVideoDecoder::open(
+        &plan.path,
+        plan.start_secs,
+        out_width,
+        out_height,
+        plan.effective_fps,
+    )
+    .map_err(|ffmpeg_error| {
+        crate::codec_support::ffmpeg_fallback_failure(
+            plan.probe.video_codec,
+            mf_error,
+            ffmpeg,
+            &ffmpeg_error,
+        )
+    })?;
+
+    tracing::info!(
+        target: "cliprs::media",
+        backend = "ffmpeg-sidecar",
+        codec = %plan.probe.video_codec,
+        ffmpeg = %ffmpeg.path.display(),
+        ffmpeg_source = ffmpeg.source.label(),
+        mf_error = %mf_error,
+        "video decode backend selected (Media Foundation could not decode)"
+    );
+    Ok(decoder)
 }
 
 impl ContinuousVideoDecoder {
@@ -112,26 +196,82 @@ impl ContinuousVideoDecoder {
             if crate::webm_probe::is_webm_path(path) {
                 let (out_width, out_height) =
                     compute_preview_dimensions(probe.width, probe.height, max_width)?;
+                let ffmpeg = cliprs_common::locate_ffmpeg();
                 let inner = ffmpeg_impl::FfmpegVideoDecoder::open(
                     path,
                     start_secs,
                     out_width,
                     out_height,
                     effective_fps,
-                )?;
+                )
+                .map_err(|err| {
+                    crate::codec_support::explain_decode_error_with_probe(path, &probe, err)
+                })?;
+                log_ffmpeg_backend(probe.video_codec, ffmpeg.as_ref(), "webm");
                 Ok(Self {
                     inner: VideoDecoderInner::Ffmpeg(inner),
+                    ffmpeg_fallback: None,
+                    mf_frames_emitted: 0,
                 })
             } else {
-                let inner = windows_impl::WindowsVideoDecoder::open(
+                let fallback_plan = FfmpegFallbackPlan {
+                    path: path.to_path_buf(),
+                    probe: probe.clone(),
+                    start_secs,
+                    max_width,
+                    effective_fps,
+                };
+
+                match windows_impl::WindowsVideoDecoder::open(
                     path,
                     start_secs,
                     max_width,
                     effective_fps,
-                )?;
-                Ok(Self {
-                    inner: VideoDecoderInner::WindowsMf(inner),
-                })
+                ) {
+                    Ok(inner) => {
+                        tracing::info!(
+                            target: "cliprs::media",
+                            backend = "mf",
+                            codec = %probe.video_codec,
+                            backend_source = "system Media Foundation",
+                            "video decode backend selected"
+                        );
+                        Ok(Self {
+                            inner: VideoDecoderInner::WindowsMf(inner),
+                            ffmpeg_fallback: Some(fallback_plan),
+                            mf_frames_emitted: 0,
+                        })
+                    }
+                    Err(mf_error) => {
+                        let ffmpeg = cliprs_common::locate_ffmpeg();
+                        let support = crate::codec_support::playback_support_for(path, &probe);
+                        if crate::codec_support::should_fallback_to_ffmpeg(
+                            &mf_error,
+                            Some(&support),
+                            ffmpeg.as_ref(),
+                        ) {
+                            let ffmpeg = ffmpeg.as_ref().expect("fallback requires ffmpeg");
+                            let inner = open_ffmpeg_fallback(&fallback_plan, ffmpeg, &mf_error)?;
+                            Ok(Self {
+                                inner: VideoDecoderInner::Ffmpeg(inner),
+                                ffmpeg_fallback: None,
+                                mf_frames_emitted: 0,
+                            })
+                        } else {
+                            tracing::warn!(
+                                target: "cliprs::media",
+                                backend = "none",
+                                codec = %probe.video_codec,
+                                mf_error = %mf_error,
+                                ffmpeg_available = ffmpeg.is_some(),
+                                "Media Foundation failed and no FFmpeg fallback was selected"
+                            );
+                            Err(crate::codec_support::explain_decode_error_with_probe(
+                                path, &probe, mf_error,
+                            ))
+                        }
+                    }
+                }
             }
         }
 
@@ -145,7 +285,10 @@ impl ContinuousVideoDecoder {
                 out_width,
                 out_height,
                 effective_fps,
-            )?;
+            )
+            .map_err(|err| {
+                crate::codec_support::explain_decode_error_with_probe(path, &probe, err)
+            })?;
             Ok(Self { inner })
         }
     }
@@ -153,12 +296,77 @@ impl ContinuousVideoDecoder {
     /// Decode and return the next sequential preview frame, or `Ok(None)` upon reaching EOF.
     pub fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
         #[cfg(target_os = "windows")]
-        match &mut self.inner {
-            VideoDecoderInner::WindowsMf(d) => d.next_frame(),
-            VideoDecoderInner::Ffmpeg(d) => d.next_frame(),
+        {
+            let result = match &mut self.inner {
+                VideoDecoderInner::WindowsMf(decoder) => decoder.next_frame(),
+                VideoDecoderInner::Ffmpeg(decoder) => return decoder.next_frame(),
+            };
+            match result {
+                Ok(Some(frame)) => {
+                    self.mf_frames_emitted += 1;
+                    Ok(Some(frame))
+                }
+                Ok(None) if self.mf_frames_emitted == 0 => {
+                    // Some broken MF decoder registrations open successfully but yield no
+                    // frames instead of returning MF_E_TOPO_CODEC_NOT_FOUND. Retry through
+                    // FFmpeg when preflight says no decoder exists, instead of showing a
+                    // silently blank preview.
+                    if let Some(plan) = self.ffmpeg_fallback.as_ref() {
+                        let support =
+                            crate::codec_support::playback_support_for(&plan.path, &plan.probe);
+                        if !support.can_decode && cliprs_common::locate_ffmpeg().is_some() {
+                            return self.try_ffmpeg_fallback(ClipError::Editor(
+                                "Media Foundation produced no frames for this codec".to_string(),
+                            ));
+                        }
+                    }
+                    Ok(None)
+                }
+                Ok(None) => Ok(None),
+                Err(mf_error) => self.try_ffmpeg_fallback(mf_error),
+            }
         }
         #[cfg(not(target_os = "windows"))]
         self.inner.next_frame()
+    }
+
+    /// Retry a failed Media Foundation decode through FFmpeg when the failure is a
+    /// missing-decoder HRESULT and a sidecar/PATH ffmpeg is available.
+    #[cfg(target_os = "windows")]
+    fn try_ffmpeg_fallback(&mut self, mf_error: ClipError) -> Result<Option<TimedPreviewFrame>> {
+        // A missing-decoder HRESULT is conclusive. For any other MF failure, only
+        // retry when preflight says this system has no decoder for the codec.
+        if !crate::codec_support::is_missing_decoder_error(&mf_error) {
+            let Some(plan) = self.ffmpeg_fallback.as_ref() else {
+                return Err(mf_error);
+            };
+            let support = crate::codec_support::playback_support_for(&plan.path, &plan.probe);
+            if support.can_decode {
+                return Err(mf_error);
+            }
+        }
+
+        let Some(plan) = self.ffmpeg_fallback.take() else {
+            return Err(mf_error);
+        };
+        let Some(ffmpeg) = cliprs_common::locate_ffmpeg() else {
+            tracing::warn!(
+                target: "cliprs::media",
+                backend = "none",
+                codec = %plan.probe.video_codec,
+                mf_error = %mf_error,
+                "Media Foundation decode failed and no FFmpeg fallback is available"
+            );
+            return Err(crate::codec_support::explain_decode_error_with_probe(
+                &plan.path,
+                &plan.probe,
+                mf_error,
+            ));
+        };
+
+        let decoder = open_ffmpeg_fallback(&plan, &ffmpeg, &mf_error)?;
+        self.inner = VideoDecoderInner::Ffmpeg(decoder);
+        self.next_frame()
     }
 
     /// Output pixel dimensions `(width, height)` of frames yielded by this decoder.
@@ -524,7 +732,37 @@ pub fn decode_clip_audio_tracks(path: &Path) -> Result<DecodedAudioTracks> {
 
     #[cfg(target_os = "windows")]
     {
-        windows_impl::decode_audio_tracks_mf(path)
+        match windows_impl::decode_audio_tracks_mf(path) {
+            Ok(tracks) => Ok(tracks),
+            Err(mf_error) => {
+                let Some(ffmpeg) = cliprs_common::locate_ffmpeg() else {
+                    return Err(mf_error);
+                };
+                tracing::info!(
+                    target: "cliprs::media",
+                    backend = "ffmpeg-sidecar",
+                    ffmpeg = %ffmpeg.path.display(),
+                    ffmpeg_source = ffmpeg.source.label(),
+                    mf_error = %mf_error,
+                    "audio decode backend selected (Media Foundation could not decode)"
+                );
+                let leading_delays_us: Vec<i64> = demuxed
+                    .audio_tracks
+                    .iter()
+                    .map(|t| t.samples.first().map(|s| s.pts_us).unwrap_or(0))
+                    .collect();
+                ffmpeg_impl::decode_audio_tracks_ffmpeg(path, &leading_delays_us).map_err(
+                    |ffmpeg_error| {
+                        ClipError::Editor(format!(
+                            "Media Foundation audio decode failed ({mf_error}). \
+                             FFmpeg fallback via {} ({}) failed: {ffmpeg_error}",
+                            ffmpeg.path.display(),
+                            ffmpeg.source.label()
+                        ))
+                    },
+                )
+            }
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1567,7 +1805,7 @@ mod windows_impl {
 }
 
 // ============================================================================
-// Non-Windows Persistent FFmpeg Implementation (macOS / Linux)
+// Persistent FFmpeg CLI Implementation (macOS/Linux, WebM, Windows fallback)
 // ============================================================================
 
 mod ffmpeg_impl {
