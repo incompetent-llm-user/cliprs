@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageCapPolicy, StorageConfig, StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -1486,6 +1486,70 @@ impl SettingsView {
                     }
                 },
             );
+
+            components::settings_divider(ui);
+            let storage_hint = format!(
+                "0 disables · max {} GB · counts .mp4/.webm clips in the clips folder",
+                StorageConfig::MAX_GB
+            );
+            components::settings_row(ui, "Total clip storage limit", Some(&storage_hint), |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+                ui.label(
+                    RichText::new("GB")
+                        .font(font_regular(12.0))
+                        .color(TEXT_MUTED),
+                );
+                components::number_field(
+                    ui,
+                    "settings_storage_max_gb",
+                    &mut self.draft.storage.max_total_gb,
+                    0..=StorageConfig::MAX_GB,
+                    72.0,
+                );
+                if self.draft.storage.max_total_gb > 0 {
+                    render_mono_readout(
+                        ui,
+                        &format_bytes(self.draft.storage.max_total_bytes()),
+                        TEXT_MUTED,
+                    );
+                }
+            });
+            components::settings_divider(ui);
+            components::settings_row(
+                ui,
+                "When the limit is reached",
+                Some("Ask each time, discard the oldest clips, override the limit, or block saves"),
+                |ui| {
+                    let selected = self.draft.storage.on_cap.label();
+                    let options = [
+                        (
+                            StorageCapPolicy::Ask,
+                            StorageCapPolicy::Ask.label().to_string(),
+                        ),
+                        (
+                            StorageCapPolicy::DiscardOldest,
+                            StorageCapPolicy::DiscardOldest.label().to_string(),
+                        ),
+                        (
+                            StorageCapPolicy::Override,
+                            StorageCapPolicy::Override.label().to_string(),
+                        ),
+                        (
+                            StorageCapPolicy::Block,
+                            StorageCapPolicy::Block.label().to_string(),
+                        ),
+                    ];
+                    let width = ui.available_width().clamp(180.0, 290.0);
+                    let _ = components::dropdown_select(
+                        ui,
+                        "settings_storage_on_cap",
+                        &mut self.draft.storage.on_cap,
+                        selected,
+                        &options,
+                        width,
+                    );
+                },
+            );
         });
     }
 
@@ -2495,10 +2559,9 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                             "auto-compress · ~{} MB target",
                             format_mb_compact(cfg.auto_compress_options.target_size_mb)
                         ),
-                        AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
-                            cfg.video_bitrate_kbps()
-                        ),
+                        AutoCompressMode::Advanced => {
+                            format!("auto-compress · {} kbps", cfg.video_bitrate_kbps())
+                        }
                     };
                     render_mono_code_pill(ui, &label);
                 }
@@ -2871,9 +2934,11 @@ pub fn validate_settings_draft(config: &AppConfig) -> std::result::Result<(), St
 
 /// Returns `true` when transitioning from `old` to `new` requires restarting [`crate::RecordingPipeline`].
 ///
-/// Changes strictly to hotkeys, chime, clipboard-on-save, start-minimized, or autostart do not
-/// require interrupting the live replay buffer. Changes to `capture`, `encoder`, `buffer`, `audio`,
-/// or `output_dir` restart the pipeline so the new settings take effect immediately.
+/// Changes strictly to hotkeys, chime, clipboard-on-save, start-minimized, autostart, or the
+/// clip storage cap do not require interrupting the live replay buffer. Storage settings are
+/// applied to the live manager via [`crate::RecordingPipeline::apply_storage_config`]. Changes
+/// to `capture`, `encoder`, `buffer`, `audio`, or `output_dir` restart the pipeline so the new
+/// settings take effect immediately.
 pub fn needs_pipeline_restart(old: &AppConfig, new: &AppConfig) -> bool {
     old.auto_compress != new.auto_compress
         || old.auto_compress_options != new.auto_compress_options
@@ -2949,6 +3014,8 @@ mod tests {
         ui_only.nestrip.server = NestripServer::Beta;
         ui_only.nestrip.auth_mode = NestripAuthMode::ApiKey;
         ui_only.nestrip.client_id = "demo-client-id".to_string();
+        ui_only.storage.max_total_gb = 25;
+        ui_only.storage.on_cap = StorageCapPolicy::DiscardOldest;
         assert!(!needs_pipeline_restart(&base, &ui_only));
 
         let mut mode = base.clone();

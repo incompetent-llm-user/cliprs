@@ -681,16 +681,23 @@ impl StorageCapPolicy {
 #[serde(default)]
 pub struct StorageConfig {
     /// Maximum combined size of recorded clips in the output directory, in whole GB
-    /// (`0` disables the cap; default 10 GB).
+    /// (`0` disables the cap; default 10 GB, maximum [`StorageConfig::MAX_GB`]).
     pub max_total_gb: u32,
     /// Policy applied when a new clip save would exceed the cap.
     pub on_cap: StorageCapPolicy,
 }
 
+impl StorageConfig {
+    /// Default cap shown to new users.
+    pub const DEFAULT_GB: u32 = 10;
+    /// Largest selectable cap (10 TB).
+    pub const MAX_GB: u32 = 10_000;
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            max_total_gb: 10,
+            max_total_gb: Self::DEFAULT_GB,
             on_cap: StorageCapPolicy::Ask,
         }
     }
@@ -698,9 +705,10 @@ impl Default for StorageConfig {
 
 impl StorageConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.max_total_gb > 100_000 {
+        if self.max_total_gb > Self::MAX_GB {
             return Err(ClipError::Config(format!(
-                "storage.max_total_gb must be in 0..=100000 (0 disables the cap), got {}",
+                "storage.max_total_gb must be in 0..={} (0 disables the cap), got {}",
+                Self::MAX_GB,
                 self.max_total_gb
             )));
         }
@@ -999,6 +1007,43 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_defaults_cap_policy_and_validation() {
+        let defaults = StorageConfig::default();
+        assert_eq!(defaults.max_total_gb, StorageConfig::DEFAULT_GB);
+        assert_eq!(defaults.on_cap, StorageCapPolicy::Ask);
+        assert_eq!(
+            defaults.max_total_bytes(),
+            u64::from(StorageConfig::DEFAULT_GB) * 1024 * 1024 * 1024
+        );
+
+        let disabled = StorageConfig {
+            max_total_gb: 0,
+            ..StorageConfig::default()
+        };
+        assert!(disabled.validate().is_ok());
+        assert_eq!(disabled.max_total_bytes(), 0);
+
+        let at_max = StorageConfig {
+            max_total_gb: StorageConfig::MAX_GB,
+            ..StorageConfig::default()
+        };
+        assert!(at_max.validate().is_ok());
+
+        let too_large = StorageConfig {
+            max_total_gb: StorageConfig::MAX_GB + 1,
+            ..StorageConfig::default()
+        };
+        assert!(too_large.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_config_without_storage_defaults_to_ten_gb_ask() {
+        let cfg: AppConfig = toml::from_str("output_dir = \"clips\"\n").expect("parse legacy");
+        assert_eq!(cfg.storage, StorageConfig::default());
+        assert_eq!(cfg.storage.on_cap, StorageCapPolicy::Ask);
+    }
 
     #[test]
     fn close_to_tray_defaults_true_and_roundtrips() {

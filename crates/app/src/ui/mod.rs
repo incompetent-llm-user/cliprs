@@ -43,7 +43,7 @@ use crate::overlay::{
     paint_in_app_overlay_in_rect, show_desktop_overlay, InAppOverlayState, OverlayNotification,
     OVERLAY_MARGIN_PX,
 };
-use crate::pipeline::{PipelineStats, RecordingPipeline};
+use crate::pipeline::{ClipSaveHandle, PipelineStats, RecordingPipeline};
 use crate::platform::{
     copy_file_to_clipboard, copy_text_to_clipboard, open_folder_selecting, set_start_with_windows,
 };
@@ -114,7 +114,7 @@ struct ActiveUploadJob {
 
 /// Active asynchronous replay export polled on the always-alive background dispatcher thread.
 struct PendingSave {
-    rx: Receiver<Result<ExportReport>>,
+    handle: ClipSaveHandle,
 }
 
 /// Synchronized `nest.rip` credential/upload state shared with the background dispatcher thread.
@@ -1068,6 +1068,12 @@ impl CliprsApp {
                     apply_errors.push(format!("pipeline init failed: {err}"));
                 }
             }
+        } else if new_config.storage != old_config.storage {
+            // Storage caps apply live: no capture restart is needed. A changed cap/policy also
+            // re-arms the cap, clearing any session-scoped temporary override.
+            if let Some(p) = self.pipeline.lock().as_ref() {
+                p.apply_storage_config(&new_config.storage);
+            }
         }
 
         let dir_changed = new_config.output_dir != old_config.output_dir;
@@ -1904,21 +1910,25 @@ impl CliprsApp {
                 let _ = self.bg_cmd_tx.try_send(BgCommand::SaveClip);
             }
             components::StorageCapChoice::DiscardOldest => {
-                let deleted = {
+                let (incoming, cap, deleted) = {
                     let guard = self.pipeline.lock();
                     guard
                         .as_ref()
                         .map(|p| {
                             let incoming = p.estimated_save_bytes(None);
-                            p.discard_oldest_for_storage_cap(incoming)
+                            let cap = p.storage_usage().1;
+                            let deleted = p.discard_oldest_for_storage_cap(incoming);
+                            (incoming, cap, deleted)
                         })
                         .unwrap_or_default()
                 };
                 if deleted.is_empty() {
-                    self.show_toast(
-                        ToastKind::Error,
-                        "No clips could be discarded to free space".to_string(),
-                    );
+                    let message = if incoming > cap {
+                        "This clip is larger than the storage limit; increase the limit in Settings"
+                    } else {
+                        "No clips could be discarded to free space"
+                    };
+                    self.show_toast(ToastKind::Error, message.to_string());
                     return;
                 }
                 self.show_toast(
@@ -2759,7 +2769,7 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
 
     // Drain any in-flight clip saves briefly on clean shutdown so no MP4 is truncated.
     for save in pending_saves {
-        if let Ok(Ok(report)) = save.rx.recv_timeout(Duration::from_secs(3)) {
+        if let Ok(Ok(report)) = save.handle.receiver().recv_timeout(Duration::from_secs(3)) {
             tracing::info!(
                 path = %report.output_path.display(),
                 "finished pending clip export during shutdown"
@@ -2861,9 +2871,9 @@ fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
             ));
             ctx.egui_ctx.request_repaint();
         }
-        Some(Ok((path, rx))) => {
-            tracing::info!(path = %path.display(), "triggered async replay clip save");
-            pending_saves.push(PendingSave { rx });
+        Some(Ok(save)) => {
+            tracing::info!(path = %save.path().display(), "triggered async replay clip save");
+            pending_saves.push(PendingSave { handle: save });
             let _ = ctx.ui_tx.try_send(BgUiEvent::Toast(
                 ToastKind::Info,
                 "Saving replay clip…".to_string(),
@@ -2908,7 +2918,7 @@ fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
 
 fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<PendingSave>) {
     let mut completed: Vec<Result<ExportReport>> = Vec::new();
-    pending_saves.retain(|save| match save.rx.try_recv() {
+    pending_saves.retain(|save| match save.handle.receiver().try_recv() {
         Ok(res) => {
             completed.push(res);
             false

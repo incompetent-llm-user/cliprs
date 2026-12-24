@@ -43,7 +43,7 @@ pub use overlay::{
     paint_in_app_overlay_in_rect, render_overlay_bitmap, show_desktop_overlay, InAppOverlayState,
     OverlayBitmap, OverlayFrameState, OverlayKind, OverlayNotification,
 };
-pub use pipeline::{PipelineStats, RecordingPipeline};
+pub use pipeline::{ClipSaveHandle, PipelineStats, RecordingPipeline};
 pub use platform::{
     copy_file_to_clipboard, copy_text_to_clipboard, is_start_with_windows_enabled,
     open_folder_selecting, open_screen_recording_settings, open_url_in_browser,

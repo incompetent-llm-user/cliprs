@@ -28,8 +28,8 @@ pub use ring::{
     TimestampPolicy,
 };
 pub use storage::{
-    clip_paths_oldest_first, is_counted_clip_file, measure_library_bytes, StorageEnforcement,
-    StorageManager,
+    clip_paths_oldest_first, is_counted_clip_file, measure_library_bytes, StorageDecision,
+    StorageEnforcement, StorageManager, StorageReservation,
 };
 pub use webm_muxer::write_webm_to_file;
 

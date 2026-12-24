@@ -15,12 +15,12 @@ use chrono::Local;
 use cliprs_audio::{AudioEngineOptions, MultiTrackAudioEngine, SharedMediaClock};
 use cliprs_buffer::{
     BufferStats, ClipExporter, ExportReport, PushOutcome, ReplayRingBuffer, StorageEnforcement,
-    StorageManager,
+    StorageManager, StorageReservation,
 };
 use cliprs_capture::{create_capture_context, sanitize_tag_for_filename};
 use cliprs_common::{
     AppConfig, AudioCodec, AudioTrackKind, CaptureBackend, CaptureTarget, ClipError,
-    EncodedAudioPacket, EncodedVideoPacket, Result,
+    EncodedAudioPacket, EncodedVideoPacket, Result, StorageConfig,
 };
 use cliprs_encoder::create_video_encoder_with_preset;
 use crossbeam_channel::{bounded, Receiver};
@@ -75,6 +75,29 @@ impl SharedPipelineMetrics {
     }
 }
 
+/// Handle for an asynchronously dispatched clip save.
+///
+/// Keeps the storage-cap byte reservation alive until the caller drops the handle (normally
+/// after receiving the export result), so a concurrent save cannot pass the same cap check.
+#[derive(Debug)]
+pub struct ClipSaveHandle {
+    path: PathBuf,
+    rx: Receiver<Result<ExportReport>>,
+    _reservation: Option<StorageReservation>,
+}
+
+impl ClipSaveHandle {
+    /// Final output path of the pending clip.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// One-shot receiver that yields the [`ExportReport`] when muxing finishes.
+    pub fn receiver(&self) -> &Receiver<Result<ExportReport>> {
+        &self.rx
+    }
+}
+
 /// Reusable live replay recording engine shared by CLI, tray/hotkeys, and GUI.
 ///
 /// Runs video capture and encoding on a dedicated `cliprs-pipeline` worker thread alongside
@@ -114,10 +137,7 @@ impl RecordingPipeline {
             cliprs_buffer::DEFAULT_EXPORT_QUEUE_CAPACITY,
             config.buffer.max_memory_bytes(),
         )?);
-        let storage = StorageManager::new(
-            config.storage.max_total_bytes(),
-            config.storage.on_cap,
-        );
+        let storage = StorageManager::new(config.storage.max_total_bytes(), config.storage.on_cap);
 
         Ok(Self {
             config,
@@ -462,28 +482,36 @@ impl RecordingPipeline {
     /// dispatch it asynchronously to the `cliprs-muxer` thread for `.mp4` export.
     ///
     /// Pass `duration_secs: None` to save the configured `config.buffer.duration_secs` window.
+    /// This low-level API writes exactly `output_path` and does **not** enforce the clip storage
+    /// cap; use [`RecordingPipeline::save_clip_to_output_dir`] for managed replay saves.
     pub fn save_clip_async(
         &self,
         output_path: PathBuf,
         duration_secs: Option<u32>,
     ) -> Result<Receiver<Result<ExportReport>>> {
-        let game_tag = {
-            let metrics = self.metrics.lock();
-            if let Some(reason) = &metrics.capture_fallback_reason {
-                return Err(ClipError::Capture(reason.clone()));
-            }
-            if self.waiting_for_game() && self.ring_buffer.stats().retained_bytes == 0 {
-                return Err(ClipError::Capture(
-                    "Waiting for a game. To record the desktop, select Clip everything in General."
-                        .into(),
-                ));
-            }
-            metrics.effective_target_name()
-        };
+        self.ensure_save_available()?;
+        let game_tag = self.metrics.lock().effective_target_name();
         let snapshot = self
             .ring_buffer
             .snapshot_with_tag(duration_secs, game_tag)?;
         self.exporter.export_async(snapshot, output_path)
+    }
+
+    /// Reject saves that have no usable replay data (capture fallback or no game focused yet).
+    ///
+    /// Checked before the storage cap so a doomed save never discards existing clips.
+    fn ensure_save_available(&self) -> Result<()> {
+        let metrics = self.metrics.lock();
+        if let Some(reason) = &metrics.capture_fallback_reason {
+            return Err(ClipError::Capture(reason.clone()));
+        }
+        if self.waiting_for_game() && self.ring_buffer.stats().retained_bytes == 0 {
+            return Err(ClipError::Capture(
+                "Waiting for a game. To record the desktop, select Clip everything in General."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Save the last `duration_secs` (or configured default window) to an auto-named `.mp4`
@@ -493,19 +521,31 @@ impl RecordingPipeline {
     /// export: depending on `storage.on_cap` this either allows the save, discards the oldest
     /// clips to make room, or fails with [`ClipError::StorageCapReached`] so the caller can
     /// prompt the user (ask policy) or surface a blocked save (block policy).
-    pub fn save_clip_to_output_dir(
-        &self,
-        duration_secs: Option<u32>,
-    ) -> Result<(PathBuf, Receiver<Result<ExportReport>>)> {
-        self.enforce_storage_cap(duration_secs)?;
+    ///
+    /// The returned handle holds a byte reservation until it is dropped, preventing a
+    /// concurrent save from passing the same cap check.
+    pub fn save_clip_to_output_dir(&self, duration_secs: Option<u32>) -> Result<ClipSaveHandle> {
+        self.ensure_save_available()?;
         let game_tag = self.metrics.lock().effective_target_name();
+        // Snapshot before enforcing the cap so a failed snapshot never discards existing clips.
+        let snapshot = self
+            .ring_buffer
+            .snapshot_with_tag(duration_secs, game_tag.clone())?;
         let output_path = self.generate_clip_path(game_tag.as_deref());
-        let rx = self.save_clip_async(output_path.clone(), duration_secs)?;
-        Ok((output_path, rx))
+        let reservation = self.enforce_storage_cap(duration_secs, Some(&output_path))?;
+        let rx = self.exporter.export_async(snapshot, output_path.clone())?;
+        Ok(ClipSaveHandle {
+            path: output_path,
+            rx,
+            _reservation: reservation,
+        })
     }
 
     /// Estimated byte size of a clip save of `duration_secs` (default: configured window),
     /// derived from the effective video + audio bitrates.
+    ///
+    /// Uses [`AppConfig::video_bitrate_kbps`], so auto-compress target size / advanced bitrate
+    /// overrides are reflected in the estimate used for the storage cap.
     pub fn estimated_save_bytes(&self, duration_secs: Option<u32>) -> u64 {
         let secs = duration_secs.unwrap_or(self.config.buffer.duration_secs);
         let total_kbps = self
@@ -517,13 +557,19 @@ impl RecordingPipeline {
     }
 
     /// Enforce the configured clip-storage cap for a save into the output directory.
-    fn enforce_storage_cap(&self, duration_secs: Option<u32>) -> Result<()> {
+    fn enforce_storage_cap(
+        &self,
+        duration_secs: Option<u32>,
+        output_path: Option<&std::path::Path>,
+    ) -> Result<Option<StorageReservation>> {
         let incoming = self.estimated_save_bytes(duration_secs);
-        match self
-            .storage
-            .enforce_before_save(&self.config.output_dir, incoming)
-        {
-            StorageEnforcement::Allowed => Ok(()),
+        let decision = self.storage.enforce_before_save_for_path(
+            &self.config.output_dir,
+            incoming,
+            output_path,
+        );
+        match decision.enforcement {
+            StorageEnforcement::Allowed => Ok(decision.reservation),
             StorageEnforcement::DiscardedOldest {
                 deleted,
                 freed_bytes,
@@ -533,16 +579,42 @@ impl RecordingPipeline {
                     freed_bytes,
                     "storage cap reached; discarded oldest clips before save"
                 );
-                Ok(())
+                Ok(decision.reservation)
             }
             StorageEnforcement::CapReached {
                 usage_bytes,
                 cap_bytes,
-            } => Err(ClipError::StorageCapReached {
-                usage_bytes,
-                cap_bytes,
-            }),
+            } => {
+                tracing::warn!(
+                    usage_bytes,
+                    cap_bytes,
+                    incoming_bytes = incoming,
+                    "clip save blocked by storage cap"
+                );
+                Err(ClipError::StorageCapReached {
+                    usage_bytes,
+                    cap_bytes,
+                })
+            }
         }
+    }
+
+    /// Apply updated storage cap settings to the live manager without restarting capture.
+    ///
+    /// A changed cap/policy clears any session-scoped temporary override so the new limit takes
+    /// effect immediately. Returns `true` when the configuration changed.
+    pub fn apply_storage_config(&self, storage: &StorageConfig) -> bool {
+        let changed = self
+            .storage
+            .apply_config(storage.max_total_bytes(), storage.on_cap);
+        if changed {
+            tracing::info!(
+                cap_gb = storage.max_total_gb,
+                policy = ?storage.on_cap,
+                "applied updated clip storage cap settings"
+            );
+        }
+        changed
     }
 
     /// Current `(usage_bytes, cap_bytes)` of the clip library in the output directory.
@@ -892,7 +964,7 @@ fn ingest_video_packets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliprs_common::{CaptureTarget, ResolutionPreset, VideoCodec};
+    use cliprs_common::{CaptureTarget, ResolutionPreset, StorageCapPolicy, VideoCodec};
     use tempfile::tempdir;
 
     #[test]
@@ -1003,6 +1075,82 @@ mod tests {
         assert_eq!(
             p3.file_name().unwrap().to_string_lossy(),
             "2026-12-15_22-00-00_Valorant-5.mp4"
+        );
+    }
+
+    #[test]
+    fn storage_cap_rejects_save_when_library_already_exceeds_limit() {
+        let dir = tempdir().expect("create tempdir");
+        let big_clip = dir.path().join("old.mp4");
+        let file = std::fs::File::create(&big_clip).expect("create fake clip");
+        // Sparse-length file: metadata size exceeds the 1 GB cap without writing 1.2 GB.
+        file.set_len(1_200_000_000).expect("extend fake clip");
+        drop(file);
+
+        let cfg = AppConfig {
+            output_dir: dir.path().to_path_buf(),
+            storage: StorageConfig {
+                max_total_gb: 1,
+                on_cap: StorageCapPolicy::Block,
+            },
+            ..AppConfig::default()
+        };
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+
+        match pipeline.enforce_storage_cap(Some(5), None) {
+            Err(ClipError::StorageCapReached {
+                usage_bytes,
+                cap_bytes,
+            }) => {
+                assert_eq!(usage_bytes, 1_200_000_000);
+                assert_eq!(cap_bytes, 1024 * 1024 * 1024);
+            }
+            other => panic!("expected StorageCapReached, got {other:?}"),
+        }
+        assert!(big_clip.exists(), "blocked saves must not discard clips");
+        assert_eq!(
+            pipeline.storage_usage(),
+            (1_200_000_000, 1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn applying_storage_config_rearms_cap_and_clears_session_override() {
+        let pipeline = RecordingPipeline::new(AppConfig::default()).expect("create pipeline");
+        pipeline.grant_storage_override();
+        assert!(pipeline.storage.override_active());
+
+        let updated = StorageConfig {
+            max_total_gb: 25,
+            on_cap: StorageCapPolicy::DiscardOldest,
+        };
+        assert!(pipeline.apply_storage_config(&updated));
+        assert_eq!(pipeline.storage.cap_bytes(), 25 * 1024 * 1024 * 1024);
+        assert_eq!(pipeline.storage.policy(), StorageCapPolicy::DiscardOldest);
+        assert!(
+            !pipeline.storage.override_active(),
+            "changing storage settings must clear a temporary session override"
+        );
+        assert!(!pipeline.apply_storage_config(&updated));
+    }
+
+    #[test]
+    fn estimated_save_bytes_uses_auto_compress_target_size() {
+        let mut cfg = AppConfig::default();
+        cfg.buffer.duration_secs = 30;
+        cfg.auto_compress = true;
+        cfg.auto_compress_options.mode = cliprs_common::AutoCompressMode::Basic;
+        cfg.auto_compress_options.target_size_mb = 25.0;
+        let expected_kbps = cfg
+            .video_bitrate_kbps()
+            .saturating_add(cfg.active_audio_bitrate_kbps());
+        let expected_bytes = u64::from(expected_kbps) * 30 * 1000 / 8;
+
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+        assert_eq!(pipeline.estimated_save_bytes(None), expected_bytes);
+        assert!(
+            expected_bytes < 25 * 1024 * 1024,
+            "basic auto-compress target must cap the estimated clip bytes"
         );
     }
 
@@ -1195,10 +1343,12 @@ mod tests {
         assert_eq!(stats.current_target_name.as_deref(), Some("Roblox"));
         assert!(stats.capture_fallback_reason.is_none());
 
-        let (path, rx) = pipeline
+        let save = pipeline
             .save_clip_to_output_dir(Some(5))
             .expect("save clip to output dir");
-        let report = rx
+        let path = save.path().to_path_buf();
+        let report = save
+            .receiver()
             .recv_timeout(Duration::from_secs(10))
             .expect("receive export report")
             .expect("export ok");
