@@ -32,10 +32,12 @@ jobs:
             label: Windows MSVC
           - os: ubuntu-24.04
             label: Linux x64
-          # Use the Intel image deliberately: GitHub's arm64 macOS runners are
-          # capacity-constrained and can fail to acquire a runner entirely.
-          - os: macos-15-intel
-            label: macOS 15 (x64)
+          # macOS is intentionally excluded from the per-push gate. Hosted macOS
+          # runners (both arm64 and x64) are capacity-constrained and were
+          # cancelled with "job was not acquired by Runner" on most branches
+          # while Windows and Linux compiled successfully. macOS remains covered
+          # by the existing CI workflow on main/PR; run this workflow manually
+          # when a branch needs macOS validation.
 
     steps:
       - name: Checkout repository
