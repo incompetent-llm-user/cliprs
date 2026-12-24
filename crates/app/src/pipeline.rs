@@ -114,10 +114,7 @@ impl RecordingPipeline {
             cliprs_buffer::DEFAULT_EXPORT_QUEUE_CAPACITY,
             config.buffer.max_memory_bytes(),
         )?);
-        let storage = StorageManager::new(
-            config.storage.max_total_bytes(),
-            config.storage.on_cap,
-        );
+        let storage = StorageManager::new(config.storage.max_total_bytes(), config.storage.on_cap);
 
         Ok(Self {
             config,
@@ -486,8 +483,8 @@ impl RecordingPipeline {
         self.exporter.export_async(snapshot, output_path)
     }
 
-    /// Save the last `duration_secs` (or configured default window) to an auto-named `.mp4`
-    /// file inside `config.output_dir`.
+    /// Save the last `duration_secs` (or configured default window) to an auto-named clip file
+    /// (`.mp4`, or `.webm` for AV1) inside `config.output_dir`.
     ///
     /// Enforces the configured clip-storage cap ([`StorageConfig`]) before dispatching the
     /// export: depending on `storage.on_cap` this either allows the save, discards the oldest
@@ -570,6 +567,9 @@ impl RecordingPipeline {
 
     /// Build a unique, timestamped clip output path inside `config.output_dir`.
     ///
+    /// Uses the *effective* codec (including an Advanced auto-compress override), so an AV1
+    /// override produces a `.webm` filename instead of WebM bytes in a `.mp4` file.
+    ///
     /// Prevents same-second rapid-save collisions (both in-memory for concurrent async exports
     /// and against existing `.mp4` / in-flight `.mp4.part` files on disk) by appending `-2`,
     /// `-3`, ... whenever needed.
@@ -595,7 +595,7 @@ impl RecordingPipeline {
             counters.retain(|k, _| k.starts_with(stamp));
         }
 
-        let ext = self.config.encoder.codec.container_ext();
+        let ext = self.config.effective_video_codec().container_ext();
         let mut seq = counters.get(&base_stem).copied().unwrap_or(0);
         loop {
             seq = seq.saturating_add(1);
@@ -892,7 +892,7 @@ fn ingest_video_packets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliprs_common::{CaptureTarget, ResolutionPreset, VideoCodec};
+    use cliprs_common::{AutoCompressMode, CaptureTarget, ResolutionPreset, VideoCodec};
     use tempfile::tempdir;
 
     #[test]
@@ -968,6 +968,58 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(fallback_name.ends_with("_cliprs.mp4"));
+    }
+
+    #[test]
+    fn generate_clip_path_uses_advanced_auto_compress_container() {
+        let dir = tempdir().expect("create tempdir");
+        let mut cfg = AppConfig {
+            output_dir: dir.path().to_path_buf(),
+            auto_compress: true,
+            ..AppConfig::default()
+        };
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        cfg.auto_compress_options.codec = VideoCodec::Av1;
+        let av1_pipeline = RecordingPipeline::new(cfg.clone()).expect("create AV1 pipeline");
+        let av1_path = av1_pipeline.generate_clip_path(None);
+        assert!(
+            av1_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("webm")),
+            "AV1 auto-compress must produce a .webm filename, got {}",
+            av1_path.display()
+        );
+
+        // HEVC keeps the MP4 container even when Advanced overrides the codec.
+        cfg.auto_compress_options.codec = VideoCodec::Hevc;
+        let hevc_pipeline = RecordingPipeline::new(cfg).expect("create HEVC pipeline");
+        let hevc_path = hevc_pipeline.generate_clip_path(None);
+        assert!(
+            hevc_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+            "HEVC auto-compress must produce a .mp4 filename, got {}",
+            hevc_path.display()
+        );
+    }
+
+    #[test]
+    fn estimated_save_bytes_uses_advanced_auto_compress_audio_override() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.game_system.enabled = true;
+        cfg.audio.microphone.enabled = false;
+        cfg.audio.voice_chat.enabled = false;
+        cfg.auto_compress = true;
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        cfg.auto_compress_options.bitrate_kbps = 4_000;
+        cfg.auto_compress_options.audio_bitrate_kbps = Some(96);
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+
+        // 4000 kbps video + one 96 kbps audio track for 30 seconds.
+        assert_eq!(
+            pipeline.estimated_save_bytes(Some(30)),
+            (4_000u64 + 96) * 30 * 1_000 / 8
+        );
     }
 
     #[test]

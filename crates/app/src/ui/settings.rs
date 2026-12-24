@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioCodec, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec, AUTO_COMPRESS_MIN_VIDEO_KBPS,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -656,6 +656,8 @@ impl SettingsView {
 
     fn render_capture_encoder_group(&mut self, ui: &mut Ui) {
         let estimate = self.draft.storage_estimate();
+        let auto_advanced = self.draft.auto_compress
+            && self.draft.auto_compress_options.mode == AutoCompressMode::Advanced;
         let est_ram_mib = estimate.ram_mib;
         let exceeds_cap = estimate.exceeds_ram_cap;
         let memory_desc = if exceeds_cap {
@@ -796,31 +798,37 @@ impl SettingsView {
                 }
                 // 0c. One-click quality preset + estimated space readout
                 let active_preset = self.draft.detect_quality_preset();
-                let preset_desc = match active_preset {
-                    Some(p) => p.description(),
-                    None => "Custom — manually tuned resolution, FPS, and bitrate below",
+                let preset_desc = if auto_advanced {
+                    "Overridden by Auto-compress (Advanced) in Storage"
+                } else {
+                    match active_preset {
+                        Some(p) => p.description(),
+                        None => "Custom — manually tuned resolution, FPS, and bitrate below",
+                    }
                 };
                 components::settings_row(ui, "Quality preset", Some(preset_desc), |ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_2;
-                    let mut selected_preset = active_preset;
-                    if components::segmented_control(
-                        ui,
-                        "settings_quality_preset",
-                        &mut selected_preset,
-                        &[
-                            (Some(QualityPreset::Low), "Low"),
-                            (Some(QualityPreset::Medium), "Medium"),
-                            (Some(QualityPreset::High), "High"),
-                            (Some(QualityPreset::Lossless), "Lossless"),
-                        ],
-                    ) {
-                        if let Some(preset) = selected_preset {
-                            self.draft.apply_quality_preset(preset);
+                    ui.add_enabled_ui(!auto_advanced, |ui| {
+                        let mut selected_preset = active_preset;
+                        if components::segmented_control(
+                            ui,
+                            "settings_quality_preset",
+                            &mut selected_preset,
+                            &[
+                                (Some(QualityPreset::Low), "Low"),
+                                (Some(QualityPreset::Medium), "Medium"),
+                                (Some(QualityPreset::High), "High"),
+                                (Some(QualityPreset::Lossless), "Lossless"),
+                            ],
+                        ) {
+                            if let Some(preset) = selected_preset {
+                                self.draft.apply_quality_preset(preset);
+                            }
                         }
-                    }
-                    if active_preset.is_none() {
-                        render_mono_code_pill(ui, "Custom");
-                    }
+                        if active_preset.is_none() {
+                            render_mono_code_pill(ui, "Custom");
+                        }
+                    });
                 });
                 let refreshed_est = self.draft.storage_estimate();
                 render_storage_estimate_strip(ui, &self.draft, &refreshed_est);
@@ -875,13 +883,19 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Output resolution",
-                    Some("GPU-scaled capture resolution, or a Custom size"),
+                    Some(if auto_advanced {
+                        "Overridden by Auto-compress (Advanced) in Storage"
+                    } else {
+                        "GPU-scaled capture resolution, or a Custom size"
+                    }),
                     |ui| {
-                        resolution_input_control(
-                            ui,
-                            "settings_output_resolution",
-                            &mut self.draft.capture.resolution,
-                        );
+                        ui.add_enabled_ui(!auto_advanced, |ui| {
+                            resolution_input_control(
+                                ui,
+                                "settings_output_resolution",
+                                &mut self.draft.capture.resolution,
+                            );
+                        });
                     },
                 );
                 components::settings_divider(ui);
@@ -890,9 +904,19 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Frame rate",
-                    Some("Target capture and encode framerate (1–240)"),
+                    Some(if auto_advanced {
+                        "Overridden by Auto-compress (Advanced) in Storage"
+                    } else {
+                        "Target capture and encode framerate (1–240)"
+                    }),
                     |ui| {
-                        fps_input_control(ui, "settings_frame_rate", &mut self.draft.capture.fps);
+                        ui.add_enabled_ui(!auto_advanced, |ui| {
+                            fps_input_control(
+                                ui,
+                                "settings_frame_rate",
+                                &mut self.draft.capture.fps,
+                            );
+                        });
                     },
                 );
                 components::settings_divider(ui);
@@ -901,7 +925,9 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Video bitrate",
-                    Some(if self.draft.auto_compress {
+                    Some(if auto_advanced {
+                        "Overridden by Auto-compress (Advanced) in Storage"
+                    } else if self.draft.auto_compress {
                         match self.draft.auto_compress_options.mode {
                             AutoCompressMode::Basic => {
                                 "Auto-compress (Basic) derives bitrate from the target file size"
@@ -915,21 +941,30 @@ impl SettingsView {
                     }),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
-                        let bitrate_mbps = (self.draft.encoder.bitrate_kbps / 1000).clamp(2, 60);
-                        render_mono_readout(ui, &format!("{bitrate_mbps} Mbps"), TEXT_PRIMARY);
+                        ui.add_enabled_ui(!auto_advanced, |ui| {
+                            let bitrate_mbps =
+                                (self.draft.encoder.bitrate_kbps / 1000).clamp(2, 60);
+                            render_mono_readout(ui, &format!("{bitrate_mbps} Mbps"), TEXT_PRIMARY);
 
-                        let mut bitrate_f32 = bitrate_mbps as f32;
-                        if components::sleek_slider(
-                            ui,
-                            "settings_video_bitrate",
-                            &mut bitrate_f32,
-                            2.0..=60.0,
-                            SLIDER_WIDTH,
-                        )
-                        .changed()
-                        {
-                            self.draft.encoder.bitrate_kbps =
-                                bitrate_f32.round().clamp(2.0, 60.0) as u32 * 1000;
+                            let mut bitrate_f32 = bitrate_mbps as f32;
+                            if components::sleek_slider(
+                                ui,
+                                "settings_video_bitrate",
+                                &mut bitrate_f32,
+                                2.0..=60.0,
+                                SLIDER_WIDTH,
+                            )
+                            .changed()
+                            {
+                                self.draft.encoder.bitrate_kbps =
+                                    bitrate_f32.round().clamp(2.0, 60.0) as u32 * 1000;
+                            }
+                        });
+                        if auto_advanced {
+                            render_mono_code_pill(
+                                ui,
+                                &format!("{} kbps effective", self.draft.video_bitrate_kbps()),
+                            );
                         }
                     },
                 );
@@ -939,18 +974,24 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Video codec",
-                    Some("H.264 / HEVC export as .mp4 · AV1 exports as .webm"),
+                    Some(if auto_advanced {
+                        "Overridden by Auto-compress (Advanced) in Storage"
+                    } else {
+                        "H.264 / HEVC export as .mp4 · AV1 exports as .webm"
+                    }),
                     |ui| {
-                        let _ = components::segmented_control(
-                            ui,
-                            "settings_video_codec",
-                            &mut self.draft.encoder.codec,
-                            &[
-                                (VideoCodec::H264, "H.264"),
-                                (VideoCodec::Hevc, "HEVC"),
-                                (VideoCodec::Av1, "AV1 (WebM)"),
-                            ],
-                        );
+                        ui.add_enabled_ui(!auto_advanced, |ui| {
+                            let _ = components::segmented_control(
+                                ui,
+                                "settings_video_codec",
+                                &mut self.draft.encoder.codec,
+                                &[
+                                    (VideoCodec::H264, "H.264"),
+                                    (VideoCodec::Hevc, "HEVC"),
+                                    (VideoCodec::Av1, "AV1 (WebM)"),
+                                ],
+                            );
+                        });
                     },
                 );
                 components::settings_divider(ui);
@@ -959,15 +1000,21 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Keyframe interval",
-                    Some("How often full (IDR) keyframes are encoded"),
+                    Some(if auto_advanced {
+                        "Overridden by Auto-compress (Advanced) in Storage"
+                    } else {
+                        "How often full (IDR) keyframes are encoded"
+                    }),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
-                        let _ = components::segmented_control(
-                            ui,
-                            "settings_keyframe_interval",
-                            &mut self.draft.encoder.keyframe_interval_secs,
-                            &[(1, "1s"), (2, "2s")],
-                        );
+                        ui.add_enabled_ui(!auto_advanced, |ui| {
+                            let _ = components::segmented_control(
+                                ui,
+                                "settings_keyframe_interval",
+                                &mut self.draft.encoder.keyframe_interval_secs,
+                                &[(1, "1s"), (2, "2s")],
+                            );
+                        });
                         help_hint(ui, "Keyframes (IDR frames) are complete pictures stored independently of other frames; everything between them is stored as deltas.\n\n• Shorter interval: more keyframes → instant seeking and frame-accurate lossless trimming at finer boundaries, but larger files.\n• Longer interval: fewer keyframes → smaller files, but seeking and lossless trims snap to coarser boundaries.\n\ncliprs saves and trims clips losslessly at keyframe boundaries, so this interval caps how precise a trim can be. 1–2s is recommended for screen recording.");
                     },
                 );
@@ -1267,36 +1314,15 @@ impl SettingsView {
         actions: &mut Vec<SettingsAction>,
     ) {
         components::settings_group(ui, "Storage", None, |ui| {
-            let mut compressed = self.draft.clone();
-            compressed.auto_compress = true;
-            let hint = match compressed.auto_compress_options.mode {
-                AutoCompressMode::Basic => format!(
-                    "Encode clips to fit ~{:.0} MB (est. {:.0} MB for {}s at current settings)",
-                    compressed.auto_compress_options.target_size_mb,
-                    compressed.estimated_clip_mb(),
-                    compressed.buffer.duration_secs
-                ),
-                AutoCompressMode::Advanced => {
-                    let o = &compressed.auto_compress_options;
-                    let res_label = match o.resolution {
-                        ResolutionPreset::Source => "source resolution".to_string(),
-                        ResolutionPreset::P1080 => "1080p".to_string(),
-                        ResolutionPreset::P720 => "720p".to_string(),
-                        ResolutionPreset::Custom { width, height } => {
-                            format!("{width}×{height}")
-                        }
-                    };
-                    format!(
-                        "Encode at {} kbps · {} · {} · {} fps (est. {:.0} MB for {}s)",
-                        compressed.video_bitrate_kbps(),
-                        o.codec.display_label(),
-                        res_label,
-                        o.fps,
-                        compressed.estimated_clip_mb(),
-                        compressed.buffer.duration_secs
-                    )
-                }
-            };
+            // Preview the effective auto-compress behavior even while the feature is off, so the
+            // row explains exactly what these options would do before the user enables them.
+            let mut preview = self.draft.clone();
+            preview.auto_compress = true;
+            let mut hint = auto_compress_summary(&preview);
+            if !self.draft.auto_compress {
+                hint = format!("When enabled: {hint}");
+            }
+
             components::settings_row(ui, "Auto-compress clips", Some(&hint), |ui| {
                 let _ = components::toggle_switch(ui, &mut self.draft.auto_compress);
             });
@@ -1326,7 +1352,7 @@ impl SettingsView {
                         components::settings_row(
                             ui,
                             "Target file size",
-                            Some("Clips are encoded to fit within this size (1–10240 MB)"),
+                            Some("Maximum saved-clip size in MB (1–10240)"),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = SPACE_2;
                                 ui.label(
@@ -1343,12 +1369,43 @@ impl SettingsView {
                                 );
                             },
                         );
+
+                        // Recompute from the edited target so the warning is never a frame stale.
+                        let mut current = self.draft.clone();
+                        current.auto_compress = true;
+                        if !current.auto_compress_target_reachable() {
+                            ui.add_space(SPACE_2);
+                            render_inline_warning_banner(
+                                ui,
+                                &auto_compress_target_warning(&current),
+                            );
+                            ui.add_space(SPACE_2);
+                        } else {
+                            let floor = format!(
+                                "Minimum-quality floor: {AUTO_COMPRESS_MIN_VIDEO_KBPS} kbps video + {} kbps audio ≈ {} per {}s clip",
+                                current.active_audio_bitrate_kbps(),
+                                format_mb_compact(current.basic_auto_compress_floor_mb()),
+                                current.buffer.duration_secs,
+                            );
+                            ui.add_space(SPACE_1);
+                            ui.horizontal(|ui| {
+                                ui.add_space(SPACE_1);
+                                components::icon_widget(ui, Icon::Info, 13.0, TEXT_MUTED)
+                                    .on_hover_text(&floor);
+                                ui.label(
+                                    RichText::new(floor)
+                                        .font(font_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.add_space(SPACE_2);
+                        }
                     }
                     AutoCompressMode::Advanced => {
                         components::settings_row(
                             ui,
                             "Codec",
-                            Some("Encoder used for compressed clips"),
+                            Some("Encoder and container used for saved clips"),
                             |ui| {
                                 let _ = components::segmented_control(
                                     ui,
@@ -1367,7 +1424,7 @@ impl SettingsView {
                         components::settings_row(
                             ui,
                             "Video bitrate",
-                            Some("Target bitrate for compressed clips (500–150000 kbps)"),
+                            Some("Target bitrate for saved clips (500–150000 kbps)"),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = SPACE_2;
                                 ui.label(
@@ -1404,7 +1461,7 @@ impl SettingsView {
                         components::settings_row(
                             ui,
                             "Resolution",
-                            Some("Scaling applied to compressed clips"),
+                            Some("Scaling applied to saved clips"),
                             |ui| {
                                 resolution_input_control(
                                     ui,
@@ -1418,7 +1475,7 @@ impl SettingsView {
                         components::settings_row(
                             ui,
                             "Frame rate",
-                            Some("Framerate for compressed clips (1–240)"),
+                            Some("Framerate for saved clips (1–240)"),
                             |ui| {
                                 fps_input_control(
                                     ui,
@@ -1427,6 +1484,94 @@ impl SettingsView {
                                 );
                             },
                         );
+                        components::settings_divider(ui);
+
+                        components::settings_row(
+                            ui,
+                            "Keyframe interval",
+                            Some("IDR keyframe cadence; lossless trims snap to these boundaries"),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                let _ = components::segmented_control(
+                                    ui,
+                                    "settings_autocompress_keyframe_interval",
+                                    &mut self.draft.auto_compress_options.keyframe_interval_secs,
+                                    &[(1, "1s"), (2, "2s")],
+                                );
+                                help_hint(ui, "Matches the general capture keyframe setting.\n\nShorter intervals produce more keyframes (larger files, finer lossless trim boundaries); longer intervals produce smaller files with coarser trim boundaries.");
+                            },
+                        );
+                        components::settings_divider(ui);
+
+                        let capture_audio_kbps = self.draft.audio.bitrate_kbps;
+                        components::settings_row(
+                            ui,
+                            "Audio bitrate",
+                            Some("Optional per-track bitrate override (64–512 kbps); codec follows the container (AAC MP4 / Opus WebM)"),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                let mut override_audio = self
+                                    .draft
+                                    .auto_compress_options
+                                    .audio_bitrate_kbps
+                                    .is_some();
+                                if components::toggle_switch(ui, &mut override_audio).changed() {
+                                    self.draft.auto_compress_options.audio_bitrate_kbps =
+                                        override_audio.then_some(capture_audio_kbps);
+                                }
+                                if let Some(kbps) =
+                                    self.draft.auto_compress_options.audio_bitrate_kbps.as_mut()
+                                {
+                                    ui.label(
+                                        RichText::new("kbps")
+                                            .font(font_regular(12.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    components::number_field(
+                                        ui,
+                                        "settings_autocompress_audio_bitrate",
+                                        kbps,
+                                        64..=512,
+                                        64.0,
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("{capture_audio_kbps} kbps (capture)"))
+                                            .font(font_regular(11.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            },
+                        );
+                        components::settings_divider(ui);
+
+                        // Effective output summary, including the container and audio codec
+                        // actually used after Advanced overrides and WebM coercion.
+                        let mut current = self.draft.clone();
+                        current.auto_compress = true;
+                        let effective = format!(
+                            "Effective: {} · {} kbps · {} · {} fps · {}s GOP · {} {} kbps → .{}",
+                            current.effective_video_codec().display_label(),
+                            self.draft.auto_compress_options.bitrate_kbps,
+                            resolution_preset_label(self.draft.auto_compress_options.resolution),
+                            self.draft.auto_compress_options.fps,
+                            self.draft.auto_compress_options.keyframe_interval_secs,
+                            audio_codec_label(current.effective_audio_codec()),
+                            current.effective_audio_bitrate_kbps(),
+                            current.effective_video_codec().container_ext(),
+                        );
+                        ui.add_space(SPACE_3);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_2;
+                            components::icon_widget(ui, Icon::Info, 13.0, TEXT_MUTED)
+                                .on_hover_text(&effective);
+                            ui.label(
+                                RichText::new(effective)
+                                    .font(font_mono(11.5))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                        ui.add_space(SPACE_3);
                     }
                 }
             }
@@ -2463,6 +2608,85 @@ fn format_mb_compact(mb: f64) -> String {
     }
 }
 
+/// Human-readable resolution preset label used by the auto-compress summary.
+fn resolution_preset_label(resolution: ResolutionPreset) -> String {
+    match resolution {
+        ResolutionPreset::Source => "source".to_string(),
+        ResolutionPreset::P1080 => "1080p".to_string(),
+        ResolutionPreset::P720 => "720p".to_string(),
+        ResolutionPreset::Custom { width, height } => format!("{width}×{height}"),
+    }
+}
+
+/// Short audio codec label used by the auto-compress summary.
+fn audio_codec_label(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::Aac => "AAC",
+        AudioCodec::Opus => "Opus",
+        AudioCodec::Pcm => "PCM",
+    }
+}
+
+/// One-line summary of the effective auto-compress configuration (target or advanced overrides).
+///
+/// `cfg` is expected to have `auto_compress = true` when previewing disabled settings, so the
+/// row can explain what would happen before the toggle is enabled.
+fn auto_compress_summary(cfg: &AppConfig) -> String {
+    let options = &cfg.auto_compress_options;
+    match options.mode {
+        AutoCompressMode::Basic => {
+            let target = options.target_mb();
+            let estimated = cfg.estimated_clip_mb();
+            let container = cfg
+                .effective_video_codec()
+                .container_ext()
+                .to_ascii_uppercase();
+            if cfg.auto_compress_target_reachable() {
+                format!(
+                    "Fit within {} — est. {} per {}s clip at {} kbps video + {} kbps audio → {container}",
+                    format_mb_compact(target),
+                    format_mb_compact(estimated),
+                    cfg.buffer.duration_secs,
+                    cfg.video_bitrate_kbps(),
+                    cfg.active_audio_bitrate_kbps(),
+                )
+            } else {
+                format!(
+                    "Target {} is not reachable — clips will be ~{} ({AUTO_COMPRESS_MIN_VIDEO_KBPS} kbps video floor)",
+                    format_mb_compact(target),
+                    format_mb_compact(estimated),
+                )
+            }
+        }
+        AutoCompressMode::Advanced => format!(
+            "{} · {} kbps · {} · {} fps · {}s GOP · {} {} kbps → .{}",
+            options.codec.display_label(),
+            options.bitrate_kbps,
+            resolution_preset_label(options.resolution),
+            options.fps,
+            options.keyframe_interval_secs,
+            audio_codec_label(cfg.effective_audio_codec()),
+            cfg.effective_audio_bitrate_kbps(),
+            cfg.effective_video_codec().container_ext(),
+        ),
+    }
+}
+
+/// Explicit warning explaining why a Basic-mode target cannot be reached and what to expect.
+fn auto_compress_target_warning(cfg: &AppConfig) -> String {
+    let target = cfg.auto_compress_options.target_mb();
+    let estimated = cfg.estimated_clip_mb();
+    format!(
+        "{}s clips cannot reach {}: {AUTO_COMPRESS_MIN_VIDEO_KBPS} kbps minimum video + {} kbps audio ≈ {} per clip. Clips will be ~{} at {} kbps video. Lower the target, shorten the replay window, or disable audio tracks.",
+        cfg.buffer.duration_secs,
+        format_mb_compact(target),
+        cfg.active_audio_bitrate_kbps(),
+        format_mb_compact(cfg.basic_auto_compress_floor_mb()),
+        format_mb_compact(estimated),
+        cfg.video_bitrate_kbps(),
+    )
+}
+
 fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEstimate) {
     let duration_label = format!("Est. clip ({}s)", cfg.buffer.duration_secs);
     let clip_val = format!("~{}", format_mb_compact(est.clip_mb));
@@ -2491,12 +2715,20 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                 render_estimate_metric(ui, "Buffer RAM", &ram_val, ram_color);
                 if cfg.auto_compress {
                     let label = match cfg.auto_compress_options.mode {
-                        AutoCompressMode::Basic => format!(
-                            "auto-compress · ~{} MB target",
-                            format_mb_compact(cfg.auto_compress_options.target_size_mb)
-                        ),
+                        AutoCompressMode::Basic => {
+                            let status = if cfg.auto_compress_target_reachable() {
+                                "target"
+                            } else {
+                                "over target"
+                            };
+                            format!(
+                                "auto-compress · {} {status}",
+                                format_mb_compact(cfg.auto_compress_options.target_size_mb)
+                            )
+                        }
                         AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
+                            "auto-compress · {} · {} kbps",
+                            cfg.effective_video_codec().display_label(),
                             cfg.video_bitrate_kbps()
                         ),
                     };
@@ -2934,6 +3166,123 @@ mod tests {
     }
 
     #[test]
+    fn validates_auto_compress_target_and_advanced_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.auto_compress = true;
+
+        cfg.auto_compress_options.target_size_mb = 0.5;
+        let err = validate_settings_draft(&cfg).expect_err("target below 1 MB");
+        assert!(err.contains("target_size_mb"), "unexpected error: {err}");
+
+        cfg.auto_compress_options.target_size_mb = 10_241.0;
+        let err = validate_settings_draft(&cfg).expect_err("target above cap");
+        assert!(err.contains("target_size_mb"), "unexpected error: {err}");
+
+        cfg.auto_compress_options.target_size_mb = 25.0;
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        cfg.auto_compress_options.keyframe_interval_secs = 0;
+        let err = validate_settings_draft(&cfg).expect_err("zero keyframe interval");
+        assert!(
+            err.contains("keyframe_interval_secs"),
+            "unexpected error: {err}"
+        );
+
+        cfg.auto_compress_options.keyframe_interval_secs = 2;
+        cfg.auto_compress_options.audio_bitrate_kbps = Some(32);
+        let err = validate_settings_draft(&cfg).expect_err("audio bitrate too low");
+        assert!(
+            err.contains("audio_bitrate_kbps"),
+            "unexpected error: {err}"
+        );
+
+        cfg.auto_compress_options.audio_bitrate_kbps = Some(128);
+        validate_settings_draft(&cfg).expect("valid advanced auto-compress settings");
+    }
+
+    #[test]
+    fn auto_compress_summary_reports_effective_and_unreachable_targets() {
+        let mut cfg = AppConfig::default();
+        cfg.auto_compress = true;
+
+        // Basic target that fits: summary names the target and the realistic estimate.
+        cfg.auto_compress_options.target_size_mb = 25.0;
+        let summary = auto_compress_summary(&cfg);
+        assert!(summary.contains("Fit within"), "summary: {summary}");
+        assert!(summary.contains("25.0 MB"), "summary: {summary}");
+        assert!(summary.contains("MP4"), "summary: {summary}");
+
+        // Basic target below the minimum bitrate floor: explicit unreachable warning.
+        cfg.auto_compress_options.target_size_mb = 1.0;
+        cfg.buffer.duration_secs = 300;
+        assert!(!cfg.auto_compress_target_reachable());
+        let summary = auto_compress_summary(&cfg);
+        assert!(summary.contains("not reachable"), "summary: {summary}");
+        let warning = auto_compress_target_warning(&cfg);
+        assert!(warning.contains("cannot reach"), "warning: {warning}");
+        assert!(
+            warning.contains(&AUTO_COMPRESS_MIN_VIDEO_KBPS.to_string()),
+            "warning should mention the bitrate floor: {warning}"
+        );
+
+        // Advanced summary reflects the effective codec, container, and forced Opus audio.
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        cfg.auto_compress_options.codec = VideoCodec::Av1;
+        cfg.auto_compress_options.bitrate_kbps = 6_000;
+        cfg.auto_compress_options.resolution = ResolutionPreset::P720;
+        cfg.auto_compress_options.fps = 24;
+        cfg.auto_compress_options.keyframe_interval_secs = 1;
+        cfg.auto_compress_options.audio_bitrate_kbps = Some(96);
+        let summary = auto_compress_summary(&cfg);
+        assert!(summary.contains("AV1"), "summary: {summary}");
+        assert!(summary.contains(".webm"), "summary: {summary}");
+        assert!(summary.contains("Opus"), "summary: {summary}");
+        assert!(summary.contains("96 kbps"), "summary: {summary}");
+        assert!(summary.contains("24 fps"), "summary: {summary}");
+        assert!(summary.contains("1s GOP"), "summary: {summary}");
+    }
+
+    #[test]
+    fn headless_smoke_renders_basic_and_advanced_auto_compress_states() {
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+        let config_path =
+            PathBuf::from("/Users/test/Library/Application Support/cliprs/config.toml");
+        let disconnected = NestripUiStatus::default();
+
+        let mut basic = AppConfig::default();
+        basic.auto_compress = true;
+        basic.auto_compress_options.target_size_mb = 1.0;
+        basic.buffer.duration_secs = 300;
+
+        let mut advanced = AppConfig::default();
+        advanced.auto_compress = true;
+        advanced.auto_compress_options.mode = AutoCompressMode::Advanced;
+        advanced.auto_compress_options.codec = VideoCodec::Av1;
+        advanced.auto_compress_options.audio_bitrate_kbps = Some(96);
+
+        for cfg in [basic, advanced] {
+            let mut view = SettingsView::new(&cfg);
+            view.section = Section::Storage;
+            for (w, h) in [(1080.0, 800.0), (740.0, 620.0)] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(BG_CANVAS))
+                        .show(ui, |ui| {
+                            let actions = view.show(ui, &cfg, &config_path, &disconnected);
+                            assert!(actions.is_empty());
+                        });
+                });
+                assert!(!output.shapes.is_empty());
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn detects_when_pipeline_restart_is_required() {
         let base = AppConfig::default();
 
@@ -2968,6 +3317,16 @@ mod tests {
         let mut options_changed = base.clone();
         options_changed.auto_compress_options.target_size_mb = 50.0;
         assert!(needs_pipeline_restart(&base, &options_changed));
+
+        let mut gop_changed = base.clone();
+        gop_changed.auto_compress_options.keyframe_interval_secs = 1;
+        assert!(needs_pipeline_restart(&base, &gop_changed));
+
+        let mut audio_override_changed = base.clone();
+        audio_override_changed
+            .auto_compress_options
+            .audio_bitrate_kbps = Some(128);
+        assert!(needs_pipeline_restart(&base, &audio_override_changed));
 
         let mut encoder_changed = base.clone();
         encoder_changed.encoder.bitrate_kbps = 16_000;

@@ -9,10 +9,10 @@ pub mod metadata;
 pub mod traits;
 
 pub use config::{
-    AppConfig, AudioConfig, AudioTrackSettings, AutoCompressConfig, AutoCompressMode,
-    BufferConfig, CaptureConfig, EncoderConfig, HotkeyConfig, NestripAuthMode, NestripConfig,
-    NestripServer, OverlayConfig, OverlayPosition, StorageCapPolicy, StorageConfig,
-    StorageEstimate, DEFAULT_NESTRIP_REDIRECT_PORT,
+    AppConfig, AudioConfig, AudioTrackSettings, AutoCompressConfig, AutoCompressMode, BufferConfig,
+    CaptureConfig, EncoderConfig, HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer,
+    OverlayConfig, OverlayPosition, StorageCapPolicy, StorageConfig, StorageEstimate,
+    AUTO_COMPRESS_BYTES_PER_MB, AUTO_COMPRESS_MIN_VIDEO_KBPS, DEFAULT_NESTRIP_REDIRECT_PORT,
 };
 pub use error::{ClipError, Result};
 pub use ffmpeg::{find_ffmpeg, find_ffprobe, force_english_locale};
@@ -320,9 +320,8 @@ start_minimized = false
         cfg.auto_compress = true;
         let compressed = cfg.storage_estimate();
         assert!(compressed.clip_mb < full.clip_mb);
-        let expected_total_kbps =
-            (cfg.auto_compress_options.target_size_mb * 8000.0 / f64::from(cfg.buffer.duration_secs))
-                as u32;
+        let expected_total_kbps = (cfg.auto_compress_options.target_size_mb * 8000.0
+            / f64::from(cfg.buffer.duration_secs)) as u32;
         let expected_video_kbps =
             expected_total_kbps.saturating_sub(cfg.active_audio_bitrate_kbps());
         assert_eq!(compressed.effective_video_kbps, expected_video_kbps);

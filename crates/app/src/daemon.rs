@@ -19,6 +19,7 @@ use crate::overlay::{show_desktop_overlay, OverlayNotification};
 use crate::pipeline::RecordingPipeline;
 use crate::platform::{copy_file_to_clipboard, copy_text_to_clipboard, open_folder_selecting};
 use crate::tray::{pump_os_events, TrayCommand, TrayDaemon, TrayStatus};
+use crate::ui::theme::format_bytes;
 
 /// Configuration flags controlling how [`run_daemon`] executes.
 #[derive(Debug, Clone, Default)]
@@ -157,6 +158,16 @@ pub fn run_daemon(
         // 1. Handle completed async MP4 saves without blocking live capture.
         in_flight_saves.retain(|rx| match rx.try_recv() {
             Ok(Ok(report)) => {
+                let target_missed =
+                    config.auto_compress_target_met(report.mux_stats.bytes_written) == Some(false);
+                if target_missed {
+                    tracing::warn!(
+                        path = %report.output_path.display(),
+                        bytes = report.mux_stats.bytes_written,
+                        target_bytes = config.auto_compress_target_bytes().unwrap_or_default(),
+                        "saved clip exceeded its Basic auto-compress target"
+                    );
+                }
                 tracing::info!(
                     path = %report.output_path.display(),
                     bytes = report.mux_stats.bytes_written,
@@ -167,12 +178,18 @@ pub fn run_daemon(
                     play_save_chime();
                 }
                 if config.overlay.enabled {
-                    let notif = OverlayNotification::clip_saved(
+                    let mut notif = OverlayNotification::clip_saved(
                         report.metadata.game_tag.as_deref(),
                         report.metadata.duration_secs,
                         report.mux_stats.bytes_written,
                     )
                     .with_badge(&save_hotkey_display);
+                    if target_missed {
+                        let target_bytes = config.auto_compress_target_bytes().unwrap_or_default();
+                        notif.title = "Clip saved · over target".to_string();
+                        notif.subtitle =
+                            format!("{} · target {}", notif.subtitle, format_bytes(target_bytes));
+                    }
                     show_desktop_overlay(notif, &config.overlay);
                 }
                 if config.copy_path_on_save {

@@ -567,6 +567,15 @@ impl AutoCompressMode {
     }
 }
 
+/// Lowest video bitrate (kbps) Basic auto-compress will use when squeezing a clip toward a
+/// target size. Below this the encoder cannot produce watchable output, so the target is
+/// reported as unreachable instead of being silently missed.
+pub const AUTO_COMPRESS_MIN_VIDEO_KBPS: u32 = 500;
+
+/// Decimal megabytes (`10^6` bytes) used consistently by auto-compress target math and the
+/// storage estimate. Not to be confused with MiB (`2^20` bytes) used by file managers.
+pub const AUTO_COMPRESS_BYTES_PER_MB: f64 = 1_000_000.0;
+
 /// Configuration for the auto-compress feature (`AppConfig::auto_compress`).
 ///
 /// Persisted as the `[auto_compress_options]` table in `config.toml`; absent tables in older
@@ -577,7 +586,7 @@ pub struct AutoCompressConfig {
     /// Whether auto-compress derives bitrate from a target file size ([`AutoCompressMode::Basic`])
     /// or applies explicit encoder overrides ([`AutoCompressMode::Advanced`]).
     pub mode: AutoCompressMode,
-    /// Basic mode: maximum target clip size in megabytes (`1.0..=10240.0`).
+    /// Basic mode: maximum target clip size in decimal megabytes (`1.0..=10240.0`).
     pub target_size_mb: f64,
     /// Advanced mode: video codec override for saved clips.
     pub codec: VideoCodec,
@@ -587,6 +596,12 @@ pub struct AutoCompressConfig {
     pub resolution: ResolutionPreset,
     /// Advanced mode: capture/encode frame rate override (`1..=240`).
     pub fps: u32,
+    /// Advanced mode: keyframe (IDR) interval override in seconds (`1..=10`). Matches the
+    /// general capture setting, so lossless trims snap to the same boundary granularity.
+    pub keyframe_interval_secs: u32,
+    /// Advanced mode: optional per-track audio bitrate override in kbps (`64..=512`).
+    /// `None` keeps the general capture [`AudioConfig::bitrate_kbps`] setting.
+    pub audio_bitrate_kbps: Option<u32>,
 }
 
 impl Default for AutoCompressConfig {
@@ -598,6 +613,8 @@ impl Default for AutoCompressConfig {
             bitrate_kbps: 4_000,
             resolution: ResolutionPreset::P1080,
             fps: 30,
+            keyframe_interval_secs: 2,
+            audio_bitrate_kbps: None,
         }
     }
 }
@@ -622,6 +639,19 @@ impl AutoCompressConfig {
                 self.fps
             )));
         }
+        if !(1..=10).contains(&self.keyframe_interval_secs) {
+            return Err(ClipError::Config(format!(
+                "auto_compress_options.keyframe_interval_secs must be in 1..=10, got {}",
+                self.keyframe_interval_secs
+            )));
+        }
+        if let Some(kbps) = self.audio_bitrate_kbps {
+            if !(64..=512).contains(&kbps) {
+                return Err(ClipError::Config(format!(
+                    "auto_compress_options.audio_bitrate_kbps must be in 64..=512, got {kbps}"
+                )));
+            }
+        }
         if let ResolutionPreset::Custom { width, height } = self.resolution {
             if width < 64 || height < 64 || width > 7680 || height > 4320 {
                 return Err(ClipError::Config(format!(
@@ -637,6 +667,16 @@ impl AutoCompressConfig {
             }
         }
         Ok(())
+    }
+
+    /// Basic-mode target clip size in decimal megabytes.
+    pub fn target_mb(&self) -> f64 {
+        self.target_size_mb
+    }
+
+    /// Basic-mode target clip size in bytes.
+    pub fn target_bytes(&self) -> u64 {
+        (self.target_size_mb * AUTO_COMPRESS_BYTES_PER_MB).floor() as u64
     }
 }
 
@@ -815,9 +855,14 @@ impl AppConfig {
     ///
     /// - Disabled: the configured `encoder.bitrate_kbps`.
     /// - Basic mode: bitrate derived from `auto_compress_options.target_size_mb` and the replay
-    ///   duration (minus active audio bitrate), clamped to `500..=encoder.bitrate_kbps` so
-    ///   auto-compress only ever reduces quality.
+    ///   duration (minus active audio bitrate), clamped to
+    ///   `AUTO_COMPRESS_MIN_VIDEO_KBPS..=encoder.bitrate_kbps` so auto-compress only ever
+    ///   reduces quality and never drops below a watchable floor.
     /// - Advanced mode: the explicit `auto_compress_options.bitrate_kbps` override.
+    ///
+    /// When Basic mode's computed rate hits the [`AUTO_COMPRESS_MIN_VIDEO_KBPS`] floor the
+    /// target may be unreachable; use [`Self::auto_compress_target_reachable`] to surface that
+    /// explicitly instead of silently missing the target.
     pub fn video_bitrate_kbps(&self) -> u32 {
         let rate = self.encoder.bitrate_kbps;
         if !self.auto_compress {
@@ -830,16 +875,99 @@ impl AppConfig {
                     (self.auto_compress_options.target_size_mb * 8000.0 / duration_secs) as u32;
                 total_kbps
                     .saturating_sub(self.active_audio_bitrate_kbps())
-                    .clamp(500, rate.max(500))
+                    .clamp(
+                        AUTO_COMPRESS_MIN_VIDEO_KBPS,
+                        rate.max(AUTO_COMPRESS_MIN_VIDEO_KBPS),
+                    )
             }
             AutoCompressMode::Advanced => self.auto_compress_options.bitrate_kbps,
         }
     }
 
+    /// Effective video codec used for recorded clips after auto-compress overrides.
+    ///
+    /// Advanced mode can switch the container (AV1 -> WebM); filename generation and
+    /// playback checks must use this rather than `encoder.codec`.
+    pub fn effective_video_codec(&self) -> VideoCodec {
+        if self.auto_compress && self.auto_compress_options.mode == AutoCompressMode::Advanced {
+            self.auto_compress_options.codec
+        } else {
+            self.encoder.codec
+        }
+    }
+
+    /// Effective audio codec for recorded clips. WebM (AV1) output always uses Opus; this
+    /// mirrors the pipeline's explicit codec switch instead of leaving it implicit.
+    pub fn effective_audio_codec(&self) -> AudioCodec {
+        if self.effective_video_codec().is_webm() {
+            AudioCodec::Opus
+        } else {
+            self.audio.codec
+        }
+    }
+
+    /// Effective per-track audio bitrate in kbps after auto-compress overrides.
+    pub fn effective_audio_bitrate_kbps(&self) -> u32 {
+        if self.auto_compress && self.auto_compress_options.mode == AutoCompressMode::Advanced {
+            self.auto_compress_options
+                .audio_bitrate_kbps
+                .unwrap_or(self.audio.bitrate_kbps)
+        } else {
+            self.audio.bitrate_kbps
+        }
+    }
+
+    /// Effective keyframe (IDR) interval in seconds after auto-compress overrides.
+    pub fn effective_keyframe_interval_secs(&self) -> u32 {
+        if self.auto_compress && self.auto_compress_options.mode == AutoCompressMode::Advanced {
+            self.auto_compress_options.keyframe_interval_secs
+        } else {
+            self.encoder.keyframe_interval_secs
+        }
+    }
+
+    /// Basic-mode auto-compress target in decimal MB, or `None` when auto-compress is off or in
+    /// Advanced mode.
+    pub fn auto_compress_target_mb(&self) -> Option<f64> {
+        (self.auto_compress && self.auto_compress_options.mode == AutoCompressMode::Basic)
+            .then_some(self.auto_compress_options.target_size_mb)
+    }
+
+    /// Basic-mode auto-compress target in bytes, or `None` when no size target applies.
+    pub fn auto_compress_target_bytes(&self) -> Option<u64> {
+        self.auto_compress_target_mb()
+            .map(|_| self.auto_compress_options.target_bytes())
+    }
+
+    /// Check an actual saved clip size against the Basic-mode target.
+    ///
+    /// Returns `None` when no size target applies (auto-compress disabled or Advanced mode),
+    /// `Some(true)` when the clip fits, and `Some(false)` when the target was missed.
+    pub fn auto_compress_target_met(&self, actual_bytes: u64) -> Option<bool> {
+        self.auto_compress_target_bytes()
+            .map(|target_bytes| actual_bytes <= target_bytes)
+    }
+
+    /// Size in decimal MB a clip would reach at the minimum watchable video bitrate plus the
+    /// currently enabled audio tracks. This is the smallest realistic Basic-mode clip.
+    pub fn basic_auto_compress_floor_mb(&self) -> f64 {
+        let total_kbps =
+            u64::from(AUTO_COMPRESS_MIN_VIDEO_KBPS) + u64::from(self.active_audio_bitrate_kbps());
+        total_kbps as f64 * f64::from(self.buffer.duration_secs) / 8000.0
+    }
+
+    /// `true` when the current Basic-mode target is achievable. Always `true` when no Basic
+    /// target applies.
+    pub fn auto_compress_target_reachable(&self) -> bool {
+        self.auto_compress_target_mb()
+            .is_none_or(|target_mb| self.estimated_clip_mb() <= target_mb)
+    }
+
     /// Apply auto-compress encoder overrides to a pipeline-bound clone of this configuration.
     ///
     /// Always applies the effective (possibly reduced) video bitrate; in
-    /// [`AutoCompressMode::Advanced`] also overrides codec, resolution scaling, and frame rate.
+    /// [`AutoCompressMode::Advanced`] also overrides codec, keyframe interval, resolution
+    /// scaling, frame rate, and (when set) per-track audio bitrate.
     pub fn apply_auto_compress_to(&self, pipeline_config: &mut AppConfig) {
         if !self.auto_compress {
             return;
@@ -847,23 +975,27 @@ impl AppConfig {
         pipeline_config.encoder.bitrate_kbps = self.video_bitrate_kbps();
         if self.auto_compress_options.mode == AutoCompressMode::Advanced {
             pipeline_config.encoder.codec = self.auto_compress_options.codec;
+            pipeline_config.encoder.keyframe_interval_secs =
+                self.auto_compress_options.keyframe_interval_secs;
             pipeline_config.capture.resolution = self.auto_compress_options.resolution;
             pipeline_config.capture.fps = self.auto_compress_options.fps;
+            if let Some(kbps) = self.auto_compress_options.audio_bitrate_kbps {
+                pipeline_config.audio.bitrate_kbps = kbps;
+            }
         }
     }
 
     /// Combined bitrate of all currently enabled audio tracks in kbps.
     pub fn active_audio_bitrate_kbps(&self) -> u32 {
-        let audio = &self.audio;
         let tracks = [
-            audio.game_system.enabled,
-            audio.microphone.enabled,
-            audio.voice_chat.enabled,
+            self.audio.game_system.enabled,
+            self.audio.microphone.enabled,
+            self.audio.voice_chat.enabled,
         ]
         .into_iter()
         .filter(|enabled| *enabled)
         .count() as u32;
-        tracks.saturating_mul(audio.bitrate_kbps)
+        tracks.saturating_mul(self.effective_audio_bitrate_kbps())
     }
 
     /// Estimated single clip size in decimal megabytes (`10^6` bytes) for `buffer.duration_secs`.
@@ -1046,5 +1178,237 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(hotkeys.save_clip, "F8");
         hotkeys.validate().expect("default hotkeys must validate");
+    }
+
+    #[test]
+    fn auto_compress_options_roundtrip_and_legacy_defaults() {
+        let defaults = AutoCompressConfig::default();
+        assert_eq!(defaults.mode, AutoCompressMode::Basic);
+        assert_eq!(defaults.target_size_mb, 25.0);
+        assert_eq!(defaults.codec, VideoCodec::H264);
+        assert_eq!(defaults.bitrate_kbps, 4_000);
+        assert_eq!(defaults.resolution, ResolutionPreset::P1080);
+        assert_eq!(defaults.fps, 30);
+        assert_eq!(defaults.keyframe_interval_secs, 2);
+        assert_eq!(defaults.audio_bitrate_kbps, None);
+        defaults.validate().expect("default auto-compress config");
+
+        // Legacy TOML without the table must keep the defaults.
+        let legacy: AppConfig =
+            toml::from_str("output_dir = \"clips\"\n").expect("parse legacy config");
+        assert_eq!(legacy.auto_compress_options, defaults);
+        assert!(!legacy.auto_compress);
+
+        // A partially persisted table keeps defaults for missing newer fields.
+        let partial: AppConfig = toml::from_str(
+            "output_dir = \"clips\"\n\
+             [auto_compress_options]\n\
+             target_size_mb = 50.0\n",
+        )
+        .expect("parse partial table");
+        assert_eq!(partial.auto_compress_options.target_size_mb, 50.0);
+        assert_eq!(partial.auto_compress_options.mode, AutoCompressMode::Basic);
+        assert_eq!(partial.auto_compress_options.keyframe_interval_secs, 2);
+        assert_eq!(partial.auto_compress_options.audio_bitrate_kbps, None);
+
+        // Every Advanced field must survive a serialize/deserialize round trip.
+        let mut cfg = AppConfig::default();
+        cfg.auto_compress = true;
+        cfg.auto_compress_options = AutoCompressConfig {
+            mode: AutoCompressMode::Advanced,
+            target_size_mb: 42.5,
+            codec: VideoCodec::Av1,
+            bitrate_kbps: 7_500,
+            resolution: ResolutionPreset::Custom {
+                width: 1600,
+                height: 900,
+            },
+            fps: 48,
+            keyframe_interval_secs: 1,
+            audio_bitrate_kbps: Some(128),
+        };
+        cfg.validate().expect("advanced config must validate");
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize config");
+        assert!(decoded.auto_compress);
+        assert_eq!(decoded.auto_compress_options, cfg.auto_compress_options);
+        assert!(encoded.contains("audio_bitrate_kbps = 128"));
+    }
+
+    #[test]
+    fn auto_compress_options_validation_rejects_out_of_range_values() {
+        let base = AutoCompressConfig::default();
+
+        let mut target_low = base.clone();
+        target_low.target_size_mb = 0.9;
+        assert!(target_low.validate().is_err());
+        let mut target_high = base.clone();
+        target_high.target_size_mb = 10_240.5;
+        assert!(target_high.validate().is_err());
+        let mut target_nan = base.clone();
+        target_nan.target_size_mb = f64::NAN;
+        assert!(target_nan.validate().is_err());
+
+        let mut bitrate_low = base.clone();
+        bitrate_low.bitrate_kbps = 499;
+        assert!(bitrate_low.validate().is_err());
+        let mut bitrate_high = base.clone();
+        bitrate_high.bitrate_kbps = 150_001;
+        assert!(bitrate_high.validate().is_err());
+
+        let mut fps_zero = base.clone();
+        fps_zero.fps = 0;
+        assert!(fps_zero.validate().is_err());
+        let mut fps_high = base.clone();
+        fps_high.fps = 241;
+        assert!(fps_high.validate().is_err());
+
+        let mut gop_zero = base.clone();
+        gop_zero.keyframe_interval_secs = 0;
+        assert!(gop_zero.validate().is_err());
+        let mut gop_high = base.clone();
+        gop_high.keyframe_interval_secs = 11;
+        assert!(gop_high.validate().is_err());
+
+        let mut audio_low = base.clone();
+        audio_low.audio_bitrate_kbps = Some(63);
+        assert!(audio_low.validate().is_err());
+        let mut audio_high = base.clone();
+        audio_high.audio_bitrate_kbps = Some(513);
+        assert!(audio_high.validate().is_err());
+
+        let mut odd_custom = base.clone();
+        odd_custom.resolution = ResolutionPreset::Custom {
+            width: 1601,
+            height: 900,
+        };
+        assert!(odd_custom.validate().is_err());
+        let mut tiny_custom = base.clone();
+        tiny_custom.resolution = ResolutionPreset::Custom {
+            width: 32,
+            height: 32,
+        };
+        assert!(tiny_custom.validate().is_err());
+
+        let mut valid_audio = base.clone();
+        valid_audio.audio_bitrate_kbps = Some(64);
+        valid_audio.validate().expect("64 kbps is valid");
+        valid_audio.audio_bitrate_kbps = Some(512);
+        valid_audio.validate().expect("512 kbps is valid");
+    }
+
+    #[test]
+    fn basic_auto_compress_derives_clamped_bitrate_and_reports_unreachable_target() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.game_system.enabled = false;
+        cfg.audio.microphone.enabled = false;
+        cfg.audio.voice_chat.enabled = false;
+        cfg.auto_compress = true;
+        cfg.auto_compress_options.mode = AutoCompressMode::Basic;
+        cfg.auto_compress_options.target_size_mb = 25.0;
+        cfg.encoder.bitrate_kbps = 10_000;
+        cfg.buffer.duration_secs = 30;
+
+        // 25 MB * 8000 / 30 s = 6666 kbps total; no audio -> all video.
+        assert_eq!(cfg.video_bitrate_kbps(), 6_666);
+        assert!(cfg.auto_compress_target_reachable());
+        assert!((cfg.estimated_clip_mb() - 25.0).abs() < 0.01);
+
+        // A target larger than the configured encoder rate must never boost bitrate.
+        cfg.auto_compress_options.target_size_mb = 10_000.0;
+        assert_eq!(cfg.video_bitrate_kbps(), cfg.encoder.bitrate_kbps);
+        assert!(cfg.auto_compress_target_reachable());
+
+        // A tiny target on a long window hits the 500 kbps video floor and is explicitly
+        // reported as unreachable instead of silently overshooting.
+        cfg.auto_compress_options.target_size_mb = 1.0;
+        cfg.buffer.duration_secs = 300;
+        cfg.audio.game_system.enabled = true;
+        cfg.audio.microphone.enabled = true;
+        assert_eq!(cfg.video_bitrate_kbps(), AUTO_COMPRESS_MIN_VIDEO_KBPS);
+        assert!(!cfg.auto_compress_target_reachable());
+        assert!((cfg.basic_auto_compress_floor_mb() - 33.15).abs() < 0.01);
+        assert!((cfg.estimated_clip_mb() - 33.15).abs() < 0.01);
+
+        // Actual-size checks are strict and only apply to Basic mode.
+        assert_eq!(cfg.auto_compress_target_bytes(), Some(1_000_000));
+        assert_eq!(cfg.auto_compress_target_met(1_000_000), Some(true));
+        assert_eq!(cfg.auto_compress_target_met(1_000_001), Some(false));
+
+        cfg.auto_compress_options.mode = AutoCompressMode::Advanced;
+        assert_eq!(cfg.auto_compress_target_bytes(), None);
+        assert_eq!(cfg.auto_compress_target_met(1), None);
+        assert!(cfg.auto_compress_target_reachable());
+
+        cfg.auto_compress = false;
+        assert_eq!(cfg.auto_compress_target_bytes(), None);
+        assert_eq!(cfg.video_bitrate_kbps(), cfg.encoder.bitrate_kbps);
+    }
+
+    #[test]
+    fn advanced_auto_compress_maps_every_override_to_the_pipeline() {
+        let mut cfg = AppConfig::default();
+        cfg.auto_compress = true;
+        cfg.auto_compress_options = AutoCompressConfig {
+            mode: AutoCompressMode::Advanced,
+            target_size_mb: 25.0,
+            codec: VideoCodec::Av1,
+            bitrate_kbps: 6_000,
+            resolution: ResolutionPreset::P720,
+            fps: 24,
+            keyframe_interval_secs: 1,
+            audio_bitrate_kbps: Some(96),
+        };
+        cfg.encoder.codec = VideoCodec::H264;
+        cfg.encoder.keyframe_interval_secs = 2;
+        cfg.capture.resolution = ResolutionPreset::P1080;
+        cfg.capture.fps = 60;
+        cfg.audio.bitrate_kbps = 192;
+
+        assert_eq!(cfg.video_bitrate_kbps(), 6_000);
+        assert_eq!(cfg.effective_video_codec(), VideoCodec::Av1);
+        assert_eq!(cfg.effective_audio_codec(), AudioCodec::Opus);
+        assert_eq!(cfg.effective_audio_bitrate_kbps(), 96);
+        assert_eq!(cfg.effective_keyframe_interval_secs(), 1);
+
+        let mut pipeline = cfg.clone();
+        cfg.apply_auto_compress_to(&mut pipeline);
+        assert_eq!(pipeline.encoder.bitrate_kbps, 6_000);
+        assert_eq!(pipeline.encoder.codec, VideoCodec::Av1);
+        assert_eq!(pipeline.encoder.keyframe_interval_secs, 1);
+        assert_eq!(pipeline.capture.resolution, ResolutionPreset::P720);
+        assert_eq!(pipeline.capture.fps, 24);
+        assert_eq!(pipeline.audio.bitrate_kbps, 96);
+        assert_eq!(pipeline.audio.codec, cfg.audio.codec);
+        assert_eq!(cfg.effective_video_codec().container_ext(), "webm");
+
+        // Advanced options must not leak into Basic mode.
+        cfg.auto_compress_options.mode = AutoCompressMode::Basic;
+        let mut basic_pipeline = cfg.clone();
+        cfg.apply_auto_compress_to(&mut basic_pipeline);
+        assert_eq!(
+            basic_pipeline.encoder.bitrate_kbps,
+            cfg.video_bitrate_kbps()
+        );
+        assert_eq!(basic_pipeline.encoder.codec, cfg.encoder.codec);
+        assert_eq!(
+            basic_pipeline.encoder.keyframe_interval_secs,
+            cfg.encoder.keyframe_interval_secs
+        );
+        assert_eq!(basic_pipeline.capture.resolution, cfg.capture.resolution);
+        assert_eq!(basic_pipeline.capture.fps, cfg.capture.fps);
+        assert_eq!(basic_pipeline.audio.bitrate_kbps, cfg.audio.bitrate_kbps);
+
+        // Disabled auto-compress is a no-op for the pipeline clone.
+        cfg.auto_compress = false;
+        let mut untouched = cfg.clone();
+        cfg.apply_auto_compress_to(&mut untouched);
+        assert_eq!(untouched, cfg);
+        assert_eq!(cfg.effective_video_codec(), cfg.encoder.codec);
+        assert_eq!(cfg.effective_audio_bitrate_kbps(), cfg.audio.bitrate_kbps);
+        assert_eq!(
+            cfg.effective_keyframe_interval_secs(),
+            cfg.encoder.keyframe_interval_secs
+        );
     }
 }

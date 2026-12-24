@@ -1374,6 +1374,11 @@ impl CliprsApp {
         while let Ok(ev) = self.bg_ui_rx.try_recv() {
             match ev {
                 BgUiEvent::ClipSaved(report) => {
+                    let target_missed = self
+                        .config
+                        .auto_compress_target_met(report.mux_stats.bytes_written)
+                        == Some(false);
+                    let target_bytes = self.config.auto_compress_target_bytes().unwrap_or_default();
                     if self.config.overlay.enabled {
                         if self
                             .toast
@@ -1388,14 +1393,25 @@ impl CliprsApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| report.output_path.display().to_string());
-                        self.show_toast(
-                            ToastKind::Success,
-                            format!(
-                                "Saved '{name}' ({}) in {} ms",
-                                format_bytes(report.mux_stats.bytes_written),
-                                report.elapsed.as_millis()
-                            ),
-                        );
+                        if target_missed {
+                            self.show_toast(
+                                ToastKind::Error,
+                                format!(
+                                    "Saved '{name}' ({}) but missed the {} auto-compress target",
+                                    format_bytes(report.mux_stats.bytes_written),
+                                    format_bytes(target_bytes),
+                                ),
+                            );
+                        } else {
+                            self.show_toast(
+                                ToastKind::Success,
+                                format!(
+                                    "Saved '{name}' ({}) in {} ms",
+                                    format_bytes(report.mux_stats.bytes_written),
+                                    report.elapsed.as_millis()
+                                ),
+                            );
+                        }
                     }
                     self.library
                         .request_scan(self.config.output_dir.clone(), ctx.clone());
@@ -2921,6 +2937,16 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
         let cfg = ctx.config.lock().clone();
         match result {
             Ok(report) => {
+                let target_check = cfg.auto_compress_target_met(report.mux_stats.bytes_written);
+                let target_missed = target_check == Some(false);
+                if target_missed {
+                    tracing::warn!(
+                        path = %report.output_path.display(),
+                        bytes = report.mux_stats.bytes_written,
+                        target_bytes = cfg.auto_compress_target_bytes().unwrap_or_default(),
+                        "saved clip exceeded its Basic auto-compress target"
+                    );
+                }
                 tracing::info!(
                     path = %report.output_path.display(),
                     bytes = report.mux_stats.bytes_written,
@@ -2935,12 +2961,18 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
                 // 2. Immediately fire desktop HUD / Notification Center banner.
                 if cfg.overlay.enabled {
                     let save_hotkey = resolve_save_hotkey_display(&ctx.shared_hotkeys, &cfg);
-                    let notif = OverlayNotification::clip_saved(
+                    let mut notif = OverlayNotification::clip_saved(
                         report.metadata.game_tag.as_deref(),
                         report.metadata.duration_secs,
                         report.mux_stats.bytes_written,
                     )
                     .with_badge(&save_hotkey);
+                    if target_missed {
+                        let target_bytes = cfg.auto_compress_target_bytes().unwrap_or_default();
+                        notif.title = "Clip saved · over target".to_string();
+                        notif.subtitle =
+                            format!("{} · target {}", notif.subtitle, format_bytes(target_bytes));
+                    }
                     show_desktop_overlay(notif.clone(), &cfg.overlay);
                     let _ = ctx.ui_tx.try_send(BgUiEvent::ShowInAppOverlay(notif));
                 }
