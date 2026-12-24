@@ -19,16 +19,12 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 
+use crate::eligibility::DetectedGpuVendors;
 use crate::EncoderVendor;
 
-/// PCI SIG vendor ID for NVIDIA.
-pub const PCI_VENDOR_ID_NVIDIA: u32 = 0x10DE;
-/// PCI SIG vendor ID for AMD (modern adapters).
-pub const PCI_VENDOR_ID_AMD: u32 = 0x1002;
-/// Legacy PCI vendor ID for ATI (pre-AMD adapters, still seen on older parts).
-pub const PCI_VENDOR_ID_ATI: u32 = 0x1022;
-/// PCI SIG vendor ID for Intel.
-pub const PCI_VENDOR_ID_INTEL: u32 = 0x8086;
+pub use crate::eligibility::{
+    PCI_VENDOR_ID_AMD, PCI_VENDOR_ID_ATI, PCI_VENDOR_ID_INTEL, PCI_VENDOR_ID_NVIDIA,
+};
 
 /// Metadata describing one DXGI adapter present in the system.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +60,10 @@ pub enum GpuPciVendor {
 impl GpuPciVendor {
     /// Classify a raw PCI vendor ID into a known vendor family.
     pub fn from_pci_id(vendor_id: u32) -> Self {
-        match vendor_id {
-            PCI_VENDOR_ID_NVIDIA => Self::Nvidia,
-            PCI_VENDOR_ID_AMD | PCI_VENDOR_ID_ATI => Self::Amd,
-            PCI_VENDOR_ID_INTEL => Self::Intel,
+        match EncoderVendor::from_pci_vendor_id(vendor_id) {
+            Some(EncoderVendor::Nvenc) => Self::Nvidia,
+            Some(EncoderVendor::Amf) => Self::Amd,
+            Some(EncoderVendor::QuickSync) => Self::Intel,
             _ => Self::Other,
         }
     }
@@ -170,29 +166,42 @@ impl GpuVendorPresence {
         })
     }
 
+    /// Platform-independent snapshot used by eligibility helpers and the settings UI.
+    pub fn detected_vendors(&self) -> DetectedGpuVendors {
+        DetectedGpuVendors {
+            nvidia: self.nvidia,
+            amd: self.amd,
+            intel: self.intel,
+            detection_failed: self.detection_failed,
+        }
+    }
+
+    /// First non-software adapter with the given PCI vendor/device IDs.
+    pub fn adapter_for_device(&self, vendor_id: u32, device_id: u32) -> Option<&GpuAdapterInfo> {
+        self.adapters.iter().find(|adapter| {
+            !adapter.is_software && adapter.vendor_id == vendor_id && adapter.device_id == device_id
+        })
+    }
+
+    /// `true` when a non-software adapter with the exact PCI vendor/device IDs is present.
+    pub fn has_adapter_device(&self, vendor_id: u32, device_id: u32) -> bool {
+        self.adapter_for_device(vendor_id, device_id).is_some()
+    }
+
     /// `true` when a hardware encoder of `vendor` family may be offered on this system.
     ///
-    /// Software / unknown / Apple vendors are never gated. NVIDIA/AMD/Intel families
-    /// require a matching physical adapter unless detection failed (fail-open).
+    /// Software and Apple VideoToolbox encoders are never gated. NVIDIA/AMD/Intel families
+    /// require a matching physical adapter; unknown ("other") hardware requires at least one
+    /// physical adapter. Detection failure fails open.
     pub fn is_encoder_vendor_present(&self, vendor: EncoderVendor) -> bool {
-        match vendor {
-            EncoderVendor::Nvenc => self.detection_failed || self.nvidia,
-            EncoderVendor::Amf => self.detection_failed || self.amd,
-            EncoderVendor::QuickSync => self.detection_failed || self.intel,
-            _ => true,
-        }
+        self.detected_vendors().allows_encoder_vendor(vendor)
     }
 
     /// `true` when an [`EncoderPreference`] hardware family may be offered on this
     /// system (used by the settings UI to hide vendor options for absent GPUs).
     /// `Auto` and `Software` are always offered.
     pub fn is_preference_present(&self, preference: EncoderPreference) -> bool {
-        match preference {
-            EncoderPreference::Nvenc => self.detection_failed || self.nvidia,
-            EncoderPreference::Amf => self.detection_failed || self.amd,
-            EncoderPreference::QuickSync => self.detection_failed || self.intel,
-            _ => true,
-        }
+        self.detected_vendors().allows_preference(preference)
     }
 
     /// Human-readable summary of detected adapters for diagnostics (`cliprs info`).
@@ -222,12 +231,7 @@ impl GpuVendorPresence {
 
 /// Map an [`EncoderVendor`] to its PCI vendor ID when the family is GPU-gated.
 pub(crate) fn pci_vendor_id(vendor: EncoderVendor) -> Option<u32> {
-    match vendor {
-        EncoderVendor::Nvenc => Some(PCI_VENDOR_ID_NVIDIA),
-        EncoderVendor::Amf => Some(PCI_VENDOR_ID_AMD),
-        EncoderVendor::QuickSync => Some(PCI_VENDOR_ID_INTEL),
-        _ => None,
-    }
+    vendor.pci_vendor_id()
 }
 
 /// Find the first present DXGI adapter matching `vendor_pci_id`, for binding a D3D11
@@ -247,4 +251,63 @@ pub(crate) fn find_adapter_by_vendor(vendor_pci_id: u32) -> Option<IDXGIAdapter1
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, vendor_id: u32, device_id: u32, is_software: bool) -> GpuAdapterInfo {
+        GpuAdapterInfo {
+            name: name.to_string(),
+            vendor_id,
+            device_id,
+            dedicated_video_memory: 0,
+            is_software,
+        }
+    }
+
+    #[test]
+    fn classifies_pci_vendor_ids() {
+        assert_eq!(GpuPciVendor::from_pci_id(0x10DE), GpuPciVendor::Nvidia);
+        assert_eq!(GpuPciVendor::from_pci_id(0x1002), GpuPciVendor::Amd);
+        assert_eq!(GpuPciVendor::from_pci_id(0x8086), GpuPciVendor::Intel);
+        assert_eq!(GpuPciVendor::from_pci_id(0xFFFF), GpuPciVendor::Other);
+    }
+
+    #[test]
+    fn presence_snapshot_matches_gpu_vendor_flags() {
+        let presence = GpuVendorPresence {
+            adapters: vec![adapter("NVIDIA GeForce RTX 3070", 0x10DE, 0x2484, false)],
+            nvidia: true,
+            ..GpuVendorPresence::default()
+        };
+        let detected = presence.detected_vendors();
+
+        assert!(detected.nvidia);
+        assert!(!detected.amd);
+        assert!(!detected.intel);
+        assert!(!detected.detection_failed);
+        assert!(presence.is_encoder_vendor_present(EncoderVendor::Nvenc));
+        assert!(!presence.is_encoder_vendor_present(EncoderVendor::Amf));
+        assert!(presence.is_preference_present(EncoderPreference::Nvenc));
+        assert!(!presence.is_preference_present(EncoderPreference::Amf));
+    }
+
+    #[test]
+    fn adapter_device_lookup_skips_software_adapters() {
+        let presence = GpuVendorPresence {
+            adapters: vec![
+                adapter("Microsoft Basic Render Driver", 0x1414, 0x8C, true),
+                adapter("AMD Radeon RX 6800", 0x1002, 0x73BF, false),
+            ],
+            amd: true,
+            ..GpuVendorPresence::default()
+        };
+
+        assert!(presence.has_adapter_device(0x1002, 0x73BF));
+        assert!(!presence.has_adapter_device(0x1414, 0x8C));
+        assert!(presence.adapter_for_device(0x1002, 0x73BF).is_some());
+        assert!(presence.adapter_for_device(0x1002, 0x0000).is_none());
+    }
 }

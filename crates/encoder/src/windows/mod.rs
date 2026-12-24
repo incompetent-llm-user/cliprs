@@ -2,8 +2,9 @@
 //!
 //! Implements zero-copy GPU encoding from WGC `ID3D11Texture2D` (BGRA8) frames via:
 //! 1. [`enumerate`]: `MFTEnumEx` discovery & vendor prioritization (NVENC -> AMF -> QuickSync -> SW),
-//!    gated by [`gpu`]: DXGI adapter vendor detection so NVENC/AMF/QuickSync are only
-//!    offered when the matching GPU is physically present.
+//!    gated by [`gpu`]: DXGI adapter vendor detection plus MFT hardware URL / declared vendor ID /
+//!    CLSID implementation-module evidence so NVENC/AMF/QuickSync are only offered when the
+//!    matching GPU is physically present.
 //! 2. [`video_processor`]: D3D11 `ID3D11VideoProcessor` GPU BGRA8 -> NV12 conversion & scaling.
 //! 3. [`mf_encoder`]: `IMFDXGIDeviceManager` + `IMFTransform` + `ICodecAPI` hardware MFT encoder.
 

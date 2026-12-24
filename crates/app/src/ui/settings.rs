@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference,
+    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
+    QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec,
 };
-use cliprs_encoder::{available_encoders, EncoderDescriptor};
+use cliprs_encoder::{
+    available_encoders, encoder_preference_is_offered, sanitize_encoder_preference,
+    DetectedGpuVendors, EncoderDescriptor,
+};
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, RichText,
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -209,6 +212,13 @@ impl SettingsView {
         let encoders_h264 = available_encoders(VideoCodec::H264);
         let encoders_hevc = available_encoders(VideoCodec::Hevc);
         let encoders_av1 = available_encoders(VideoCodec::Av1);
+        let detected = match draft.encoder.codec {
+            VideoCodec::H264 => &encoders_h264,
+            VideoCodec::Hevc => &encoders_hevc,
+            VideoCodec::Av1 => &encoders_av1,
+        };
+        draft.encoder.preference =
+            sanitize_encoder_preference(draft.encoder.preference, detected, detected_gpu_vendors());
 
         let displays = enumerate_displays();
         let output_dir_text = draft.output_dir.to_string_lossy().into_owned();
@@ -275,11 +285,25 @@ impl SettingsView {
             format_process_name_list(&self.draft.capture.game_process_allowlist);
         self.nestrip_client_secret = self.saved_nestrip_client_secret.clone();
         self.nestrip_api_key = self.saved_nestrip_api_key.clone();
+        self.sanitize_draft_encoder_preference();
     }
 
     /// Alias for [`Self::reset_from`] synchronizing the draft state from the active config.
     pub fn sync_from_config(&mut self, active_config: &AppConfig) {
         self.reset_from(active_config);
+    }
+
+    /// Reset a stale hardware encoder preference to `Auto` when the selected codec has no
+    /// encoder for that vendor or the matching GPU is no longer present.
+    fn sanitize_draft_encoder_preference(&mut self) {
+        let presence = detected_gpu_vendors();
+        let detected = match self.draft.encoder.codec {
+            VideoCodec::H264 => &self.encoders_h264,
+            VideoCodec::Hevc => &self.encoders_hevc,
+            VideoCodec::Av1 => &self.encoders_av1,
+        };
+        self.draft.encoder.preference =
+            sanitize_encoder_preference(self.draft.encoder.preference, detected, presence);
     }
 
     /// Refresh OS audio endpoints and available video encoders.
@@ -297,6 +321,7 @@ impl SettingsView {
         self.encoders_h264 = available_encoders(VideoCodec::H264);
         self.encoders_hevc = available_encoders(VideoCodec::Hevc);
         self.encoders_av1 = available_encoders(VideoCodec::Av1);
+        self.sanitize_draft_encoder_preference();
     }
 
     fn current_codec_encoders(&self) -> &[EncoderDescriptor] {
@@ -664,40 +689,20 @@ impl SettingsView {
             format!("Hard RAM limit for replay buffer (est. {est_ram_mib:.1} MB)")
         };
 
-        let detected = self.current_codec_encoders();
-        let pref_options = [
-            EncoderPreference::Auto,
-            EncoderPreference::Nvenc,
-            EncoderPreference::Amf,
-            EncoderPreference::QuickSync,
-            EncoderPreference::Software,
-        ];
-        // GPU vendor gating (Windows): only offer a hardware vendor family when a
-        // matching GPU adapter is actually present (DXGI detection in cliprs-encoder),
-        // so NVENC/AMF/QuickSync are never offered for absent GPUs. Auto, Software,
-        // and the currently saved selection always remain visible.
-        let vendor_present = |pref: &EncoderPreference| -> bool {
-            #[cfg(target_os = "windows")]
-            {
-                cliprs_encoder::GpuVendorPresence::cached().is_preference_present(*pref)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = pref;
-                true
-            }
-        };
-        let encoder_dropdown_options: Vec<(EncoderPreference, String)> = pref_options
-            .into_iter()
-            .filter(|pref| {
-                matches!(pref, EncoderPreference::Auto | EncoderPreference::Software)
-                    || *pref == self.draft.encoder.preference
-                    || vendor_present(pref)
-            })
-            .map(|pref| (pref, encoder_preference_label(pref, detected)))
-            .collect();
+        // Never display or persist a hardware preference that is not backed by a matching
+        // GPU and an encoder for the currently selected codec. If the saved preference is
+        // stale (GPU removed, codec switched), fall back to Auto rather than showing a
+        // phantom option that would fail at pipeline start.
+        self.sanitize_draft_encoder_preference();
+        let presence = detected_gpu_vendors();
+        let detected = self.current_codec_encoders().to_vec();
+        let encoder_dropdown_options: Vec<(EncoderPreference, String)> =
+            offered_encoder_preferences(&detected, presence)
+                .into_iter()
+                .map(|pref| (pref, encoder_preference_label(pref, &detected)))
+                .collect();
         let selected_encoder_label =
-            encoder_preference_label(self.draft.encoder.preference, detected);
+            encoder_preference_label(self.draft.encoder.preference, &detected);
 
         let mut rescan_displays_requested = false;
         let mut target_options: Vec<(CaptureTarget, String)> = Vec::new();
@@ -2762,6 +2767,39 @@ fn detect_duplicate_hotkeys(specs: &[&str; 4]) -> [bool; 4] {
     duplicates
 }
 
+fn detected_gpu_vendors() -> DetectedGpuVendors {
+    #[cfg(target_os = "windows")]
+    {
+        cliprs_encoder::GpuVendorPresence::cached().detected_vendors()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Non-Windows backends are not gated by DXGI; VideoToolbox/FFmpeg report their
+        // own availability and the settings UI always exposes Auto/Software.
+        DetectedGpuVendors::all()
+    }
+}
+
+/// Encoder preferences to show in the settings dropdown for the current codec.
+///
+/// Hardware vendor options require both a present adapter and an enumerated encoder for
+/// that vendor + codec, so e.g. NVIDIA AV1 is not offered on an H.264/HEVC-only NVENC GPU.
+fn offered_encoder_preferences(
+    detected: &[EncoderDescriptor],
+    presence: DetectedGpuVendors,
+) -> Vec<EncoderPreference> {
+    [
+        EncoderPreference::Auto,
+        EncoderPreference::Nvenc,
+        EncoderPreference::Amf,
+        EncoderPreference::QuickSync,
+        EncoderPreference::Software,
+    ]
+    .into_iter()
+    .filter(|preference| encoder_preference_is_offered(*preference, detected, presence))
+    .collect()
+}
+
 fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescriptor]) -> String {
     let hw_tag = |enc: &EncoderDescriptor| if enc.is_hardware { "[HW]" } else { "[SW]" };
 
@@ -3028,6 +3066,114 @@ mod tests {
         assert_eq!(
             encoder_preference_label(EncoderPreference::Software, &detected),
             "[SW] Pure-Rust H.264 Fallback"
+        );
+    }
+
+    #[test]
+    fn encoder_dropdown_hides_vendor_options_without_matching_gpu() {
+        let descriptor =
+            |id: &str, vendor: EncoderVendor, preference: EncoderPreference| EncoderDescriptor {
+                id: id.to_string(),
+                name: format!("{vendor} encoder"),
+                codec: VideoCodec::H264,
+                vendor,
+                preference,
+                is_hardware: vendor != EncoderVendor::Software,
+            };
+        let encoders = vec![
+            descriptor(
+                "mf-h264-nvenc",
+                EncoderVendor::Nvenc,
+                EncoderPreference::Nvenc,
+            ),
+            descriptor("mf-h264-amf", EncoderVendor::Amf, EncoderPreference::Amf),
+            descriptor(
+                "mf-h264-quicksync",
+                EncoderVendor::QuickSync,
+                EncoderPreference::QuickSync,
+            ),
+            descriptor(
+                "mf-h264-software",
+                EncoderVendor::Software,
+                EncoderPreference::Software,
+            ),
+        ];
+
+        assert_eq!(
+            offered_encoder_preferences(&encoders, DetectedGpuVendors::all()),
+            vec![
+                EncoderPreference::Auto,
+                EncoderPreference::Nvenc,
+                EncoderPreference::Amf,
+                EncoderPreference::QuickSync,
+                EncoderPreference::Software,
+            ]
+        );
+        assert_eq!(
+            offered_encoder_preferences(
+                &encoders,
+                DetectedGpuVendors {
+                    nvidia: true,
+                    ..DetectedGpuVendors::none()
+                }
+            ),
+            vec![
+                EncoderPreference::Auto,
+                EncoderPreference::Nvenc,
+                EncoderPreference::Software,
+            ]
+        );
+        assert_eq!(
+            offered_encoder_preferences(
+                &encoders,
+                DetectedGpuVendors {
+                    amd: true,
+                    ..DetectedGpuVendors::none()
+                }
+            ),
+            vec![
+                EncoderPreference::Auto,
+                EncoderPreference::Amf,
+                EncoderPreference::Software,
+            ]
+        );
+        assert_eq!(
+            offered_encoder_preferences(
+                &encoders,
+                DetectedGpuVendors {
+                    intel: true,
+                    ..DetectedGpuVendors::none()
+                }
+            ),
+            vec![
+                EncoderPreference::Auto,
+                EncoderPreference::QuickSync,
+                EncoderPreference::Software,
+            ]
+        );
+        assert_eq!(
+            offered_encoder_preferences(&encoders, DetectedGpuVendors::none()),
+            vec![EncoderPreference::Auto, EncoderPreference::Software]
+        );
+    }
+
+    #[test]
+    fn stale_hardware_preference_is_sanitized_to_auto() {
+        let encoders = vec![EncoderDescriptor {
+            id: "pure-rust-h264".to_string(),
+            name: "Pure-Rust H.264 Fallback".to_string(),
+            codec: VideoCodec::H264,
+            vendor: EncoderVendor::Software,
+            preference: EncoderPreference::Software,
+            is_hardware: false,
+        }];
+        assert_eq!(
+            sanitize_encoder_preference(
+                EncoderPreference::Nvenc,
+                &encoders,
+                DetectedGpuVendors::none()
+            ),
+            EncoderPreference::Auto
         );
     }
 

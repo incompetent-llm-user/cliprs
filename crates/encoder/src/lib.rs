@@ -3,9 +3,10 @@
 //! - **Windows (`#[cfg(target_os = "windows")]`)**: Zero-copy Direct3D 11 GPU Video Processor
 //!   (`BGRA8 -> NV12` + hardware scaling) feeding Media Foundation hardware `IMFTransform` MFTs
 //!   prioritized as **NVENC -> AMD AMF -> Intel QuickSync -> other HW MFT -> software MFT**.
-//!   Hardware MFTs are gated behind DXGI GPU vendor detection ([`windows::gpu`]):
-//!   NVENC is only offered when an NVIDIA adapter is present, AMF behind AMD, and
-//!   QuickSync behind Intel.
+//!   Hardware MFTs are gated behind DXGI GPU vendor detection ([`windows::gpu`]);
+//!   vendor attribution uses the MFT hardware URL, declared vendor ID, and CLSID
+//!   implementation module before the friendly name. NVENC is only offered when an
+//!   NVIDIA adapter is present, AMF behind AMD, and QuickSync behind Intel.
 //! - **macOS / Linux**: Real-time streaming [`ffmpeg_pipe::FfmpegPipeEncoder`] (Apple
 //!   VideoToolbox hardware acceleration on macOS, `libx264`/`libx265` ultrafast/zerolatency
 //!   fallback) plus zero-dependency [`fallback::PureRustH264Encoder`] Constrained Baseline
@@ -13,6 +14,7 @@
 //! - **Cross-platform bitstream utilities**: [`nal`] Annex-B NAL parser, parameter-set
 //!   extractor (`SPS+PPS` / `VPS+SPS+PPS`), IDR keyframe detector, and streaming AU assembler.
 
+pub mod eligibility;
 pub mod fallback;
 pub mod ffmpeg_pipe;
 #[cfg(all(target_os = "linux", feature = "ffmpeg-next"))]
@@ -21,14 +23,19 @@ pub mod nal;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use eligibility::{
+    encoder_descriptor_is_eligible, encoder_preference_is_offered, first_eligible_encoder,
+    pci_device_id_from_symbolic_link, pci_vendor_id_from_symbolic_link,
+    sanitize_encoder_preference, DetectedGpuVendors, EncoderVendorEvidence, ResolvedEncoderVendor,
+    PCI_VENDOR_ID_AMD, PCI_VENDOR_ID_ATI, PCI_VENDOR_ID_INTEL, PCI_VENDOR_ID_NVIDIA,
+};
+
 use std::fmt;
 
 #[cfg(not(target_os = "windows"))]
 use cliprs_common::ClipError;
 #[cfg(target_os = "windows")]
 pub use cliprs_common::D3D11DeviceHandle;
-#[cfg(target_os = "windows")]
-pub use windows::gpu::{GpuAdapterInfo, GpuPciVendor, GpuVendorPresence};
 pub use cliprs_common::{
     AudioEncoder, EncodedAudioPacket, EncodedVideoPacket, EncoderConfig, EncoderPreference,
     ResolutionPreset, Result, VideoCodec, VideoEncoder,
@@ -39,6 +46,8 @@ pub use nal::{
     contains_keyframe, extract_parameter_sets, iter_annex_b_nals, normalize_to_4byte_annex_b,
     AnnexBAuAssembler, AnnexBNal, ParameterSetCache,
 };
+#[cfg(target_os = "windows")]
+pub use windows::gpu::{GpuAdapterInfo, GpuPciVendor, GpuVendorPresence};
 
 /// Platform-specific shared GPU device handle accepted by [`create_video_encoder`].
 ///
@@ -139,13 +148,38 @@ pub fn classify_encoder_vendor(
     }
 }
 
+/// Keep the first item for each available key, preserving order. Items without a key are all
+/// retained because the absence of an identity must not cause distinct items to be merged.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn deduplicate_by_key<T, K>(
+    items: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> Option<K>,
+) -> Vec<T>
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| match key(item) {
+            Some(key) => seen.insert(key),
+            None => true,
+        })
+        .collect()
+}
+
 /// Enumerate all available video encoders for `codec` on the current platform, ordered best-first.
 pub fn available_encoders(codec: VideoCodec) -> Vec<EncoderDescriptor> {
     #[cfg(target_os = "windows")]
     {
+        // Defense in depth: MFT discovery already gates vendor MFTs on DXGI adapters, but
+        // filter again here so a classification slip can never leak a phantom hardware
+        // option into settings/CLI output.
+        let presence = windows::gpu::GpuVendorPresence::cached().detected_vendors();
         let mut list: Vec<EncoderDescriptor> = windows::enumerate::available_all_mf_encoders(codec)
             .into_iter()
             .map(|info| info.to_descriptor())
+            .filter(|descriptor| encoder_descriptor_is_eligible(descriptor, presence))
             .collect();
         if codec == VideoCodec::H264 {
             list.push(pure_rust_h264_descriptor());
@@ -289,6 +323,52 @@ mod tests {
         );
 
         assert!(nv.2 < amd.2 && amd.2 < qsv.2 && qsv.2 < other.2 && other.2 < sw.2);
+    }
+
+    #[test]
+    fn deduplicate_by_key_keeps_first_entry_and_preserves_order() {
+        let entries = vec![
+            (Some(2), "first"),
+            (Some(1), "second"),
+            (Some(2), "duplicate"),
+            (Some(3), "third"),
+            (Some(1), "another duplicate"),
+        ];
+
+        let unique = deduplicate_by_key(entries, |entry| entry.0);
+
+        assert_eq!(
+            unique,
+            vec![(Some(2), "first"), (Some(1), "second"), (Some(3), "third")]
+        );
+    }
+
+    #[test]
+    fn deduplicate_by_key_preserves_distinct_and_missing_identities() {
+        let entries = vec![
+            (Some(1), "shared friendly name"),
+            (Some(2), "shared friendly name"),
+            (None, "shared friendly name"),
+            (None, "shared friendly name"),
+        ];
+
+        let unique = deduplicate_by_key(entries.iter().copied(), |entry| entry.0);
+
+        assert_eq!(unique, entries);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn available_encoders_never_include_absent_gpu_vendor_hardware() {
+        let presence = windows::gpu::GpuVendorPresence::cached().detected_vendors();
+        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+            for encoder in available_encoders(codec) {
+                assert!(
+                    eligibility::encoder_descriptor_is_eligible(&encoder, presence),
+                    "phantom hardware encoder offered without matching GPU: {encoder:?}"
+                );
+            }
+        }
     }
 
     #[test]
