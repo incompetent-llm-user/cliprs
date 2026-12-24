@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, AutoCompressMode, CaptureTarget, EncoderPreference, HotkeyConfig,
-    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset,
-    ResolutionPreset, StorageEstimate, VideoCodec,
+    AppConfig, AudioTrackSettings, AutoCompressMode, BufferConfig, CaptureTarget,
+    EncoderPreference, HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig,
+    OverlayPosition, QualityPreset, ResolutionPreset, StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -197,6 +197,7 @@ impl SettingsView {
     pub fn new(active_config: &AppConfig) -> Self {
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut draft = active_config.clone();
+        draft.buffer.max_memory_mb = BufferConfig::clamp_memory_mb(draft.buffer.max_memory_mb);
         #[cfg(target_os = "windows")]
         {
             draft.start_with_windows = is_start_with_windows_enabled();
@@ -264,6 +265,8 @@ impl SettingsView {
     /// Reset editable draft fields back to `active_config`.
     pub fn reset_from(&mut self, active_config: &AppConfig) {
         self.draft = active_config.clone();
+        self.draft.buffer.max_memory_mb =
+            BufferConfig::clamp_memory_mb(self.draft.buffer.max_memory_mb);
         #[cfg(target_os = "windows")]
         {
             self.draft.start_with_windows = is_start_with_windows_enabled();
@@ -855,18 +858,21 @@ impl SettingsView {
                         readout_color,
                     );
 
-                    let mut mem_f32 = (self.draft.buffer.max_memory_mb as f32).clamp(32.0, 512.0);
+                    let mut mem_f32 = (self.draft.buffer.max_memory_mb as f32).clamp(
+                        BufferConfig::MIN_UI_MEMORY_MB as f32,
+                        BufferConfig::MAX_MEMORY_MB as f32,
+                    );
                     if components::sleek_slider(
                         ui,
                         "settings_memory_cap",
                         &mut mem_f32,
-                        32.0..=512.0,
+                        BufferConfig::MIN_UI_MEMORY_MB as f32..=BufferConfig::MAX_MEMORY_MB as f32,
                         SLIDER_WIDTH,
                     )
                     .changed()
                     {
-                        self.draft.buffer.max_memory_mb =
-                            ((mem_f32 / 8.0).round() as u32 * 8).clamp(32, 512);
+                        self.draft.buffer.max_memory_mb = ((mem_f32 / 8.0).round() as u32 * 8)
+                            .clamp(BufferConfig::MIN_UI_MEMORY_MB, BufferConfig::MAX_MEMORY_MB);
                     }
                 });
                 components::settings_divider(ui);
@@ -2495,10 +2501,9 @@ fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEsti
                             "auto-compress · ~{} MB target",
                             format_mb_compact(cfg.auto_compress_options.target_size_mb)
                         ),
-                        AutoCompressMode::Advanced => format!(
-                            "auto-compress · {} kbps",
-                            cfg.video_bitrate_kbps()
-                        ),
+                        AutoCompressMode::Advanced => {
+                            format!("auto-compress · {} kbps", cfg.video_bitrate_kbps())
+                        }
                     };
                     render_mono_code_pill(ui, &label);
                 }

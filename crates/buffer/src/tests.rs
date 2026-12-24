@@ -473,8 +473,361 @@ fn hard_memory_cap_audio_eviction_and_oversized_single_gop_edge_cases() {
     ));
     let stats_recovered = ring2.stats();
     assert_eq!(stats_recovered.gop_count, 1);
-    assert_eq!(stats_recovered.evicted_gops, 1);
+    assert_eq!(
+        stats_recovered.dropped_over_memory_cap, 1,
+        "the oversized keyframe must be refused before it can consume memory"
+    );
+    assert_eq!(stats_recovered.evicted_gops, 0);
     assert!(stats_recovered.retained_bytes <= cap_bytes);
+}
+
+#[test]
+fn memory_cap_counts_allocated_packet_capacity_not_just_live_packets() {
+    let cfg = BufferConfig {
+        duration_secs: 300,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 10,
+    };
+    // Large enough to hold the tiny GOP without eviction, so we can inspect the accounting.
+    let ring = ReplayRingBuffer::new(cfg.clone());
+
+    ring.push_video(make_video_pkt(0, 0, 33_333, true, 512, true, None));
+    let mut payload_bytes = 0usize;
+    for i in 1..=200i64 {
+        let pts = i * 33_333;
+        let pkt = make_video_pkt(pts, pts, 33_333, false, 8, false, None);
+        payload_bytes = payload_bytes.saturating_add(pkt.byte_len());
+        ring.push_video(pkt);
+    }
+
+    let stats = ring.stats();
+    assert_eq!(stats.gop_count, 1);
+    assert!(
+        stats.video_bytes
+            >= payload_bytes.saturating_add(
+                (stats.video_packets).saturating_mul(std::mem::size_of::<EncodedVideoPacket>())
+            ),
+        "video accounting ({}) must charge the allocated packet slots, not only payload ({})",
+        stats.video_bytes,
+        payload_bytes
+    );
+
+    // Now repeat under a tiny cap: the instant the GOP cannot fit (including its allocated
+    // packet-vector slots) it must be refused, rather than letting real heap exceed the cap.
+    let cap_bytes = 24_000usize;
+    let tight = ReplayRingBuffer::with_max_memory_bytes(cfg, cap_bytes);
+    let mut refused = 0usize;
+    tight.push_video(make_video_pkt(0, 0, 33_333, true, 512, true, None));
+    for i in 1..=2_000i64 {
+        let pts = i * 33_333;
+        let outcome = tight.push_video(make_video_pkt(pts, pts, 33_333, false, 8, false, None));
+        if outcome == PushOutcome::DroppedOverMemoryCap {
+            refused = refused.saturating_add(1);
+        }
+        let s = tight.stats();
+        assert!(
+            s.retained_bytes <= cap_bytes,
+            "retained_bytes {} exceeded cap {} at packet {i}",
+            s.retained_bytes,
+            cap_bytes
+        );
+        assert!(
+            s.peak_retained_bytes <= cap_bytes,
+            "peak {} exceeded cap {} at packet {i}",
+            s.peak_retained_bytes,
+            cap_bytes
+        );
+    }
+    assert!(
+        refused > 0,
+        "a growing GOP must eventually be refused once allocated slots exceed the cap"
+    );
+    assert_eq!(tight.stats().gop_count, 0);
+    assert!(tight.stats().dropped_over_memory_cap > 0);
+}
+
+#[test]
+fn memory_cap_holds_for_audio_heavy_tracks_with_pre_roll() {
+    let cfg = BufferConfig {
+        duration_secs: 5,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 10,
+    };
+    let cap_bytes = 12_000usize;
+    let ring = ReplayRingBuffer::with_max_memory_bytes(cfg, cap_bytes);
+
+    ring.push_video(make_video_pkt(0, 0, 33_333, true, 500, true, None));
+    let tracks = [
+        (1u8, AudioTrackKind::GameSystem, 0x11u8),
+        (2, AudioTrackKind::Microphone, 0x22),
+        (3, AudioTrackKind::VoiceChat, 0x33),
+    ];
+    for i in 0..1_500i64 {
+        let pts = i * 20_000;
+        for &(track_id, kind, marker) in &tracks {
+            ring.push_audio(make_aac_pkt(
+                track_id,
+                kind,
+                pts,
+                20_000,
+                vec![marker; 128],
+                None,
+            ));
+            let s = ring.stats();
+            assert!(
+                s.retained_bytes <= cap_bytes,
+                "audio-heavy retained_bytes {} exceeded cap {} at packet {i}",
+                s.retained_bytes,
+                cap_bytes
+            );
+            assert!(s.peak_retained_bytes <= cap_bytes);
+        }
+    }
+
+    let stats = ring.stats();
+    assert_eq!(
+        stats.gop_count, 1,
+        "audio pressure must not evict the sole GOP"
+    );
+    assert!(stats.evicted_audio_packets > 0);
+    assert!(stats.retained_bytes <= cap_bytes);
+    assert!(stats.peak_retained_bytes <= cap_bytes);
+}
+
+#[test]
+fn memory_cap_holds_for_many_small_video_packets_and_many_gops() {
+    let cfg = BufferConfig {
+        duration_secs: 300,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 10,
+    };
+    let cap_bytes = 20_000usize;
+    let ring = ReplayRingBuffer::with_max_memory_bytes(cfg, cap_bytes);
+
+    for gop in 0..200i64 {
+        for frame in 0..40i64 {
+            let pts = (gop * 40 + frame) * 10_000;
+            ring.push_video(make_video_pkt(
+                pts,
+                pts,
+                10_000,
+                frame == 0,
+                16,
+                frame == 0,
+                None,
+            ));
+            let s = ring.stats();
+            assert!(
+                s.retained_bytes <= cap_bytes,
+                "retained_bytes {} exceeded cap {} at gop {gop} frame {frame}",
+                s.retained_bytes,
+                cap_bytes
+            );
+            assert!(
+                s.peak_retained_bytes <= cap_bytes,
+                "peak {} exceeded cap {} at gop {gop} frame {frame}",
+                s.peak_retained_bytes,
+                cap_bytes
+            );
+        }
+    }
+
+    let stats = ring.stats();
+    assert!(stats.evicted_gops > 0);
+    assert!(stats.gop_count >= 1);
+    assert!(stats.retained_bytes <= cap_bytes);
+    assert!(stats.peak_retained_bytes <= cap_bytes);
+    let snap = ring.snapshot(None).expect("snapshot under memory pressure");
+    assert!(snap.video_packets[0].is_keyframe);
+}
+
+#[test]
+fn zero_and_tiny_caps_retain_no_auxiliary_overhead() {
+    let cfg = BufferConfig {
+        duration_secs: 30,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 10,
+    };
+    let ring = ReplayRingBuffer::with_max_memory_bytes(cfg.clone(), 0);
+
+    let keyframe = make_video_pkt(0, 0, 33_333, true, 512, true, Some(annex_b_h264_config()));
+    assert_eq!(ring.push_video(keyframe), PushOutcome::DroppedOverMemoryCap);
+    assert_eq!(ring.stats().retained_bytes, 0);
+    assert_eq!(ring.stats().gop_count, 0);
+
+    let audio = make_aac_pkt(
+        1,
+        AudioTrackKind::GameSystem,
+        0,
+        20_000,
+        vec![0x11; 256],
+        Some(Bytes::from_static(&[0x11, 0x90])),
+    );
+    assert_eq!(ring.push_audio(audio), PushOutcome::DroppedOverMemoryCap);
+    assert_eq!(ring.stats().retained_bytes, 0);
+    assert_eq!(ring.stats().audio_packets, 0);
+
+    // A 1-byte cap may hold one tiny sample's payload, but never the GOP/track auxiliary
+    // allocations beyond it.
+    let barely = ReplayRingBuffer::with_max_memory_bytes(cfg, 1);
+    barely.push_video(make_video_pkt(0, 0, 33_333, true, 8, false, None));
+    assert!(barely.stats().retained_bytes <= 1);
+    assert!(barely.stats().peak_retained_bytes <= 1);
+}
+
+#[test]
+fn configured_512_mib_limit_is_exact_and_oversized_samples_are_refused() {
+    let cfg = BufferConfig {
+        duration_secs: 30,
+        max_memory_mb: BufferConfig::MAX_MEMORY_MB,
+        pre_roll_margin_secs: 2,
+    };
+    assert_eq!(cfg.max_memory_bytes(), 512 * 1024 * 1024);
+    let ring = ReplayRingBuffer::new(cfg);
+    assert_eq!(ring.max_memory_bytes(), 512 * 1024 * 1024);
+
+    // A sample larger than the configured cap is refused before retention, and a normal
+    // keyframe afterwards still starts a clean GOP.
+    let cap_bytes = 8_000usize;
+    let cfg_small = BufferConfig {
+        duration_secs: 30,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 0,
+    };
+    let tight = ReplayRingBuffer::with_max_memory_bytes(cfg_small, cap_bytes);
+    assert_eq!(
+        tight.push_video(make_video_pkt(
+            0,
+            0,
+            33_333,
+            true,
+            cap_bytes + 1,
+            true,
+            None
+        )),
+        PushOutcome::DroppedOverMemoryCap
+    );
+    assert_eq!(tight.stats().gop_count, 0);
+    assert!(tight.stats().retained_bytes <= cap_bytes);
+    assert_eq!(
+        tight.push_video(make_video_pkt(
+            1_000_000, 1_000_000, 33_333, true, 500, true, None
+        )),
+        PushOutcome::Accepted
+    );
+    assert_eq!(tight.stats().gop_count, 1);
+    assert!(tight.stats().retained_bytes <= cap_bytes);
+
+    // An oversized keyframe arriving later must not evict the usable GOP that is already
+    // buffered; it is refused before any state mutation.
+    assert_eq!(
+        tight.push_video(make_video_pkt(
+            2_000_000,
+            2_000_000,
+            33_333,
+            true,
+            cap_bytes + 1,
+            true,
+            None
+        )),
+        PushOutcome::DroppedOverMemoryCap
+    );
+    assert_eq!(tight.stats().gop_count, 1);
+    assert!(tight.stats().retained_bytes <= cap_bytes);
+}
+
+#[test]
+fn video_batch_in_flight_bytes_are_reserved_against_the_cap() {
+    let cfg = BufferConfig {
+        duration_secs: 300,
+        max_memory_mb: 16,
+        pre_roll_margin_secs: 10,
+    };
+    let cap_bytes = 64_000usize;
+    let ring = ReplayRingBuffer::with_max_memory_bytes(cfg, cap_bytes);
+
+    // Pre-fill close to the cap.
+    ring.push_video(make_video_pkt(0, 0, 100_000, true, 1_000, true, None));
+    for i in 1..8i64 {
+        let pts = i * 100_000;
+        ring.push_video(make_video_pkt(pts, pts, 100_000, false, 1_500, false, None));
+    }
+
+    // A multi-packet encoder burst must evict old data up front so ring-retained bytes plus the
+    // still-unpushed members of this burst never exceed the cap.
+    let batch: Vec<_> = (0..12i64)
+        .map(|i| {
+            let pts = 1_000_000 + i * 33_333;
+            make_video_pkt(pts, pts, 33_333, i == 0, 1_200, i == 0, None)
+        })
+        .collect();
+    let outcomes = ring.push_video_batch(batch);
+    assert_eq!(outcomes.len(), 12);
+
+    let stats = ring.stats();
+    assert!(stats.retained_bytes <= cap_bytes);
+    assert!(stats.peak_retained_bytes <= cap_bytes);
+    assert!(
+        stats.gop_count >= 1,
+        "the batch's initial keyframe must be usable"
+    );
+
+    // A batch that cannot fit at all is refused incrementally instead of overrunning the cap.
+    let tight = ReplayRingBuffer::with_max_memory_bytes(
+        BufferConfig {
+            duration_secs: 300,
+            max_memory_mb: 16,
+            pre_roll_margin_secs: 10,
+        },
+        4_000,
+    );
+    let oversized_batch: Vec<_> = (0..40i64)
+        .map(|i| {
+            let pts = i * 33_333;
+            make_video_pkt(pts, pts, 33_333, i == 0, 512, i == 0, None)
+        })
+        .collect();
+    let outcomes = tight.push_video_batch(oversized_batch);
+    assert_eq!(outcomes.len(), 40);
+    assert!(
+        outcomes.contains(&PushOutcome::DroppedOverMemoryCap),
+        "an over-cap batch must report dropped packets"
+    );
+    assert!(tight.stats().retained_bytes <= 4_000);
+    assert!(tight.stats().peak_retained_bytes <= 4_000);
+}
+
+#[test]
+fn memory_cap_holds_at_512_mib_with_shared_payloads() {
+    let cfg = BufferConfig {
+        duration_secs: 300,
+        max_memory_mb: BufferConfig::MAX_MEMORY_MB,
+        pre_roll_margin_secs: 10,
+    };
+    let cap_bytes = cfg.max_memory_bytes();
+    let ring = ReplayRingBuffer::new(cfg);
+
+    // Test the 512 MiB eviction arithmetic without allocating 512 MiB: every packet references
+    // the same 1 MiB payload, but the ring accounts each logical payload once per packet.
+    let shared = Bytes::from(vec![0xA5; 1024 * 1024]);
+    ring.push_video(make_video_pkt(0, 0, 33_333, true, 1024, true, None));
+    for i in 1..700i64 {
+        let mut pkt = make_video_pkt(i * 33_333, i * 33_333, 33_333, i % 300 == 0, 8, false, None);
+        pkt.data = shared.clone();
+        pkt.is_keyframe = i % 300 == 0;
+        ring.push_video(pkt);
+        let s = ring.stats();
+        assert!(
+            s.retained_bytes <= cap_bytes,
+            "512 MiB cap breached at packet {i}: {} > {}",
+            s.retained_bytes,
+            cap_bytes
+        );
+        assert!(s.peak_retained_bytes <= cap_bytes);
+    }
+    let stats = ring.stats();
+    assert!(stats.evicted_gops > 0);
+    assert!(stats.retained_bytes <= cap_bytes);
 }
 
 // ============================================================================

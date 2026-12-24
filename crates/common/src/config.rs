@@ -109,8 +109,15 @@ pub struct BufferConfig {
     /// Target replay window duration in seconds (5..=300).
     pub duration_secs: u32,
     /// Hard upper bound on encoded packet memory in MiB to guarantee bounded RAM usage.
+    ///
+    /// This is the single source of truth for the replay-buffer RAM ceiling: the UI slider,
+    /// preset auto-tuning, CLI sizing, and ring-buffer enforcement all use
+    /// [`BufferConfig::MAX_MEMORY_MB`] / [`BufferConfig::max_memory_bytes`].
     pub max_memory_mb: u32,
     /// Extra GOP slack in seconds retained to ensure complete keyframe-aligned replay windows.
+    ///
+    /// Pre-roll frames are retained in the same ring buffer and therefore count against
+    /// `max_memory_mb` exactly like the configured replay window.
     pub pre_roll_margin_secs: u32,
 }
 
@@ -118,13 +125,30 @@ impl Default for BufferConfig {
     fn default() -> Self {
         Self {
             duration_secs: 30,
-            max_memory_mb: 64,
+            max_memory_mb: Self::DEFAULT_MEMORY_MB,
             pre_roll_margin_secs: 2,
         }
     }
 }
 
 impl BufferConfig {
+    /// Default replay-buffer memory ceiling (MiB).
+    pub const DEFAULT_MEMORY_MB: u32 = 64;
+    /// Lowest accepted memory ceiling (MiB). Kept for backwards-compatible config files.
+    pub const MIN_MEMORY_MB: u32 = 16;
+    /// Lowest value exposed by the settings slider (MiB).
+    pub const MIN_UI_MEMORY_MB: u32 = 32;
+    /// Maximum replay-buffer memory ceiling (MiB).
+    ///
+    /// This is a hard product limit, not merely a slider hint: config validation rejects
+    /// larger values and the ring buffer enforces exactly this many bytes.
+    pub const MAX_MEMORY_MB: u32 = 512;
+
+    /// Clamp an arbitrary MiB value into the supported range.
+    pub fn clamp_memory_mb(max_memory_mb: u32) -> u32 {
+        max_memory_mb.clamp(Self::MIN_MEMORY_MB, Self::MAX_MEMORY_MB)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(5..=300).contains(&self.duration_secs) {
             return Err(ClipError::Config(format!(
@@ -132,9 +156,11 @@ impl BufferConfig {
                 self.duration_secs
             )));
         }
-        if !(16..=4096).contains(&self.max_memory_mb) {
+        if !(Self::MIN_MEMORY_MB..=Self::MAX_MEMORY_MB).contains(&self.max_memory_mb) {
             return Err(ClipError::Config(format!(
-                "buffer.max_memory_mb must be in 16..=4096, got {}",
+                "buffer.max_memory_mb must be in {}..={}, got {}",
+                Self::MIN_MEMORY_MB,
+                Self::MAX_MEMORY_MB,
                 self.max_memory_mb
             )));
         }
@@ -148,6 +174,9 @@ impl BufferConfig {
     }
 
     /// Maximum ring buffer capacity in bytes.
+    ///
+    /// Uses binary MiB (2^20) so the enforced ceiling matches the `max_memory_mb` readout
+    /// exactly at the 512 MiB maximum.
     pub fn max_memory_bytes(&self) -> usize {
         (self.max_memory_mb as usize).saturating_mul(1024 * 1024)
     }
@@ -873,12 +902,21 @@ impl AppConfig {
     }
 
     /// Detailed clip/library storage and replay-buffer RAM estimate for the current settings.
+    ///
+    /// `ram_mib` covers everything the ring keeps resident: the requested replay window plus
+    /// the configured pre-roll margin (but not per-packet framing/allocator overhead, which the
+    /// enforced cap accounts for separately).
     pub fn storage_estimate(&self) -> StorageEstimate {
         let effective_video_kbps = self.video_bitrate_kbps();
         let total_audio_kbps = self.active_audio_bitrate_kbps();
         let total_kbps = f64::from(effective_video_kbps.saturating_add(total_audio_kbps));
         let clip_mb = total_kbps * f64::from(self.buffer.duration_secs) / 8000.0;
-        let ram_mib = clip_mb / 1.048_576;
+        let retained_secs = f64::from(
+            self.buffer
+                .duration_secs
+                .saturating_add(self.buffer.pre_roll_margin_secs),
+        );
+        let ram_mib = total_kbps * retained_secs / 8000.0 / 1.048_576;
         let mb_per_minute = total_kbps * 60.0 / 8000.0;
         StorageEstimate {
             clip_mb,
@@ -915,7 +953,8 @@ impl AppConfig {
         let needed_mib = (self.storage_estimate().ram_mib * 1.1).ceil() as u32;
         if needed_mib > self.buffer.max_memory_mb {
             let rounded = needed_mib.div_ceil(16).saturating_mul(16);
-            self.buffer.max_memory_mb = rounded.clamp(32, 512);
+            self.buffer.max_memory_mb =
+                rounded.clamp(BufferConfig::MIN_UI_MEMORY_MB, BufferConfig::MAX_MEMORY_MB);
         }
     }
 
@@ -972,12 +1011,25 @@ impl AppConfig {
     }
 
     /// Load configuration from `path`, returning `AppConfig::default()` if the file does not exist.
+    ///
+    /// Legacy configs may contain `buffer.max_memory_mb` values above the current hard maximum
+    /// (older builds accepted up to 4096 MiB). Clamp those on load instead of failing startup so
+    /// the enforced ceiling and the UI-reported ceiling always agree.
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let mut cfg: Self = toml::from_str(&raw)?;
+        let clamped = BufferConfig::clamp_memory_mb(cfg.buffer.max_memory_mb);
+        if clamped != cfg.buffer.max_memory_mb {
+            tracing::warn!(
+                configured_mb = cfg.buffer.max_memory_mb,
+                clamped_mb = clamped,
+                "buffer.max_memory_mb exceeded the supported range; clamping to the hard cap"
+            );
+            cfg.buffer.max_memory_mb = clamped;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1046,5 +1098,69 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(hotkeys.save_clip, "F8");
         hotkeys.validate().expect("default hotkeys must validate");
+    }
+
+    #[test]
+    fn buffer_memory_cap_range_is_single_source_of_truth() {
+        assert_eq!(BufferConfig::MAX_MEMORY_MB, 512);
+        assert_eq!(BufferConfig::MIN_MEMORY_MB, 16);
+        assert_eq!(BufferConfig::clamp_memory_mb(0), 16);
+        assert_eq!(BufferConfig::clamp_memory_mb(64), 64);
+        assert_eq!(BufferConfig::clamp_memory_mb(4096), 512);
+
+        let max_cfg = BufferConfig {
+            duration_secs: 30,
+            max_memory_mb: BufferConfig::MAX_MEMORY_MB,
+            pre_roll_margin_secs: 2,
+        };
+        assert_eq!(max_cfg.max_memory_bytes(), 512 * 1024 * 1024);
+        max_cfg
+            .validate()
+            .expect("512 MiB is the supported maximum");
+
+        let over = BufferConfig {
+            max_memory_mb: BufferConfig::MAX_MEMORY_MB + 1,
+            ..max_cfg.clone()
+        };
+        assert!(
+            over.validate().is_err(),
+            "values above 512 MiB must be rejected"
+        );
+
+        let under = BufferConfig {
+            max_memory_mb: BufferConfig::MIN_MEMORY_MB - 1,
+            ..max_cfg
+        };
+        assert!(under.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_oversized_memory_cap_is_clamped_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cliprs.toml");
+        let mut legacy = AppConfig::default();
+        legacy.buffer.max_memory_mb = 4096;
+        let encoded = toml::to_string_pretty(&legacy).expect("serialize legacy config");
+        fs::write(&path, encoded).expect("write config");
+
+        let loaded = AppConfig::load_or_default(&path).expect("legacy config must load");
+        assert_eq!(loaded.buffer.max_memory_mb, BufferConfig::MAX_MEMORY_MB);
+        loaded.validate().expect("clamped config validates");
+    }
+
+    #[test]
+    fn ram_estimate_includes_pre_roll_margin() {
+        let base = AppConfig {
+            auto_compress: false,
+            ..AppConfig::default()
+        };
+        let mut no_pre_roll = base.clone();
+        no_pre_roll.buffer.pre_roll_margin_secs = 0;
+        let with_pre_roll = base.storage_estimate();
+        let without = no_pre_roll.storage_estimate();
+        assert!(
+            with_pre_roll.ram_mib > without.ram_mib,
+            "pre-roll frames are retained in RAM and must be part of the estimate"
+        );
     }
 }

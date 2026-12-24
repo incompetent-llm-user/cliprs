@@ -114,10 +114,7 @@ impl RecordingPipeline {
             cliprs_buffer::DEFAULT_EXPORT_QUEUE_CAPACITY,
             config.buffer.max_memory_bytes(),
         )?);
-        let storage = StorageManager::new(
-            config.storage.max_total_bytes(),
-            config.storage.on_cap,
-        );
+        let storage = StorageManager::new(config.storage.max_total_bytes(), config.storage.on_cap);
 
         Ok(Self {
             config,
@@ -869,31 +866,70 @@ fn ingest_video_packets(
         return;
     }
 
-    let mut packet_count = 0u64;
-    let mut keyframe_count = 0u64;
+    let packet_count = packets.len() as u64;
+    let keyframe_count = packets.iter().filter(|packet| packet.is_keyframe).count() as u64;
 
-    for packet in packets {
-        if packet.is_keyframe {
-            keyframe_count = keyframe_count.saturating_add(1);
-        }
-        ring_buffer.push_video(packet);
-        packet_count = packet_count.saturating_add(1);
-    }
+    // Push as one batch so the not-yet-ingested members are reserved against the same memory
+    // cap (the encoder owns those payloads before the ring can see them).
+    ring_buffer.push_video_batch(packets);
 
-    let retained_bytes = ring_buffer.stats().retained_bytes;
     let mut m = metrics.lock();
     m.encoded_packets = m.encoded_packets.saturating_add(packet_count);
     m.keyframes_encoded = m.keyframes_encoded.saturating_add(keyframe_count);
-    if retained_bytes > m.peak_buffer_bytes {
-        m.peak_buffer_bytes = retained_bytes;
+    let peak_retained = ring_buffer.stats().peak_retained_bytes;
+    if peak_retained > m.peak_buffer_bytes {
+        m.peak_buffer_bytes = peak_retained;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliprs_common::{CaptureTarget, ResolutionPreset, VideoCodec};
+    use bytes::Bytes;
+    use cliprs_common::{
+        AudioCodec, CaptureTarget, EncodedAudioPacket, ResolutionPreset, VideoCodec,
+    };
     use tempfile::tempdir;
+
+    #[test]
+    fn pipeline_peak_buffer_bytes_never_exceeds_configured_cap() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.max_memory_mb = 16;
+        cfg.output_dir = dir.path().to_path_buf();
+        let cap_bytes = cfg.buffer.max_memory_bytes();
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+
+        let audio_payload = vec![0x5A; 256 * 1024];
+        for i in 0..300i64 {
+            let packet = EncodedAudioPacket {
+                track_id: 1,
+                kind: AudioTrackKind::GameSystem,
+                pts_us: i * 20_000,
+                duration_us: 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Aac,
+                data: Bytes::from(audio_payload.clone()),
+                audio_specific_config: None,
+            };
+            pipeline.push_audio_packet(packet);
+            assert!(
+                pipeline.ring_buffer().stats().retained_bytes <= cap_bytes,
+                "ring retained_bytes exceeded cap at audio packet {i}"
+            );
+        }
+
+        let stats = pipeline.stats();
+        assert!(
+            stats.peak_buffer_bytes <= cap_bytes,
+            "pipeline peak {} exceeded configured cap {}",
+            stats.peak_buffer_bytes,
+            cap_bytes
+        );
+        assert!(stats.buffer.retained_bytes <= cap_bytes);
+        assert!(stats.buffer.evicted_audio_packets > 0);
+    }
 
     #[test]
     fn game_mode_blocks_start_and_recovery_while_idle_and_respects_pause() {

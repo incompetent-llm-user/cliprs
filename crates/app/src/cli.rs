@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cliprs_audio::enumerate_audio_devices;
 use cliprs_capture::{detect_active_game, enumerate_displays};
-use cliprs_common::{AppConfig, CaptureTarget, ClipError, ResolutionPreset, Result, VideoCodec};
+use cliprs_common::{
+    AppConfig, BufferConfig, CaptureTarget, ClipError, ResolutionPreset, Result, VideoCodec,
+};
 use cliprs_editor::{
     compress_for_target, trim_clip, CompressOptions, TrimOptions, DISCORD_FREE_TARGET_MB,
 };
@@ -311,12 +313,15 @@ pub fn build_test_capture_config(
     config.buffer.duration_secs = buffer_window_secs;
     config.buffer.pre_roll_margin_secs = 2;
 
-    // Size hard memory ceiling cleanly for the requested window + bitrate (minimum 64 MiB).
+    // Size hard memory ceiling cleanly for the requested window + bitrate (minimum 64 MiB),
+    // never exceeding the product-wide hard cap enforced by the ring buffer.
     let estimated_bytes = u64::from(args.bitrate_kbps)
         .saturating_mul(1000 / 8)
         .saturating_mul(u64::from(buffer_window_secs.saturating_add(4)));
     let estimated_mb = (estimated_bytes / (1024 * 1024)).saturating_add(32);
-    let max_memory_mb = u32::try_from(estimated_mb).unwrap_or(4096).clamp(64, 4096);
+    let max_memory_mb = u32::try_from(estimated_mb)
+        .unwrap_or(BufferConfig::MAX_MEMORY_MB)
+        .clamp(64, BufferConfig::MAX_MEMORY_MB);
     config.buffer.max_memory_mb = max_memory_mb;
 
     config.validate()?;
